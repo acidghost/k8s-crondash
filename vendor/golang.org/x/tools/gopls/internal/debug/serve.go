@@ -9,6 +9,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"go/types"
 	"html/template"
 	"io"
 	stdlog "log"
@@ -32,6 +33,7 @@ import (
 	"golang.org/x/tools/gopls/internal/protocol"
 	"golang.org/x/tools/gopls/internal/util/bug"
 	versionpkg "golang.org/x/tools/gopls/internal/version"
+	"golang.org/x/tools/internal/collection/set"
 	"golang.org/x/tools/internal/event"
 	"golang.org/x/tools/internal/event/core"
 	"golang.org/x/tools/internal/event/export"
@@ -84,13 +86,12 @@ func (st *State) Bugs() []bug.Bug {
 // Caches returns the set of Cache objects currently being served.
 func (st *State) Caches() []*cache.Cache {
 	var caches []*cache.Cache
-	seen := make(map[string]struct{})
+	seen := make(set.Set[string])
 	for _, client := range st.Clients() {
 		cache := client.Session.Cache()
-		if _, found := seen[cache.ID()]; found {
+		if !seen.Insert(cache.ID()) {
 			continue
 		}
-		seen[cache.ID()] = struct{}{}
 		caches = append(caches, cache)
 	}
 	return caches
@@ -503,12 +504,15 @@ func (i *Instance) SetLogFile(logfile string, isDaemon bool) (func(), error) {
 }
 
 // Serve starts and runs a debug server in the background on the given addr.
-// It also logs the port the server starts on, to allow for :0 auto assigned
-// ports.
+// It also logs the port the server starts on, to allow for localhost:0 auto
+// assigned ports.
 func (i *Instance) Serve(ctx context.Context, addr string) (string, error) {
 	stdlog.SetFlags(stdlog.Lshortfile)
 	if addr == "" {
 		return "", nil
+	}
+	if strings.HasPrefix(addr, ":") {
+		return "", fmt.Errorf("debug address %s implicitly binds all network interfaces; please use an explicit host such as 0.0.0.0 (all interfaces) or localhost (safer)", addr)
 	}
 	i.serveMu.Lock()
 	defer i.serveMu.Unlock()
@@ -635,9 +639,12 @@ func messageType(l log.Level) protocol.MessageType {
 	case log.Warning:
 		return protocol.Warning
 	case log.Debug:
-		return protocol.Log
+		return protocol.Debug
+	case log.Info:
+		return protocol.Info
+	default:
+		return protocol.Info
 	}
-	return protocol.Info
 }
 
 func makeInstanceExporter(i *Instance) event.Exporter {
@@ -800,6 +807,18 @@ Unknown page
 		}
 		return s
 	},
+	"objectString": func(obj types.Object) string {
+		// Assume we're printing objects from the package of interest.
+		this := obj.Pkg()
+		qual := func(pkg *types.Package) string {
+			if this == pkg {
+				return "" // same package; unqualified
+			}
+			return pkg.Name()
+		}
+		return types.ObjectString(obj, qual)
+	},
+
 	// TODO(rfindley): re-enable option inspection.
 	// "options": func(s *cache.Session) []sessionOption {
 	// 	return showOptions(s.Options())
@@ -1037,11 +1056,21 @@ var PackageTmpl = template.Must(template.Must(BaseTemplate.Clone()).Parse(`
  {{end}}
 </ul>
 
+<h2>Package-level symbols</h2>
+<ul>
+ {{with $scope := .Package.Types.Scope}}
+ {{range $name := $scope.Names}}
+    {{with $obj := $scope.Lookup $name}}
+    <li>{{objectString .}}<br/>
+    {{end}}
+ {{end}}
+ {{end}}
+</ul>
+
 {{end}}
 {{/*
 TODO:
  - link to godoc (tricky: in server package)
- - show Object inventory of types.Package.Scope
  - show index info (xrefs, methodsets, tests)
  - call DiagnoseFile on each file?
 */}}

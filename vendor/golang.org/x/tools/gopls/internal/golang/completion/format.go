@@ -19,6 +19,7 @@ import (
 	"golang.org/x/tools/gopls/internal/util/safetoken"
 	"golang.org/x/tools/gopls/internal/util/typesutil"
 	internalastutil "golang.org/x/tools/internal/astutil"
+	"golang.org/x/tools/internal/collection/set"
 	"golang.org/x/tools/internal/event"
 	"golang.org/x/tools/internal/imports"
 )
@@ -27,6 +28,34 @@ var (
 	errNoMatch  = errors.New("not a surrounding match")
 	errLowScore = errors.New("not a high scoring candidate")
 )
+
+// labelDetails builds the LSP label details for a candidate. detail is the
+// type of the candidate, and description its import path, empty unless
+// accepting the candidate adds an import.
+//
+// The detail is rendered immediately after the label with no spacing, so a
+// function drops its "func" prefix and everything else gains a leading space.
+func labelDetails(kind protocol.CompletionItemKind, detail, description string) *protocol.CompletionItemLabelDetails {
+	switch kind {
+	case protocol.FunctionCompletion, protocol.MethodCompletion:
+		detail = strings.TrimPrefix(detail, "func")
+	case protocol.ModuleCompletion:
+		// The detail of a package is its quoted import path, which the
+		// description already reports.
+		detail = ""
+	default:
+		if detail != "" {
+			detail = " " + detail
+		}
+	}
+	if detail == "" && description == "" {
+		return nil
+	}
+	return &protocol.CompletionItemLabelDetails{
+		Detail:      detail,
+		Description: description,
+	}
+}
 
 // item formats a candidate to a CompletionItem.
 func (c *completer) item(ctx context.Context, cand candidate) (CompletionItem, error) {
@@ -52,6 +81,7 @@ func (c *completer) item(ctx context.Context, cand candidate) (CompletionItem, e
 	var (
 		label         = cand.name
 		detail        = types.TypeString(obj.Type(), c.qual)
+		description   string // import path, if accepting the item adds an import
 		insert        = label
 		kind          = protocol.TextCompletion
 		snip          snippet.Builder
@@ -148,7 +178,7 @@ Suffixes:
 					free := inferableTypeParams(sig)
 					for i := sig.TypeParams().Len() - 1; i >= 0; i-- {
 						tparam := sig.TypeParams().At(i)
-						if !free[tparam] {
+						if !free.Contains(tparam) {
 							break
 						}
 						tparams = tparams[:i] // eliminate
@@ -180,6 +210,10 @@ Suffixes:
 		}
 	}
 
+	// The label details hold the import path separately, so they use the
+	// detail from before the "(from ...)" text is appended to it.
+	labelDetail := detail
+
 	// If this candidate needs an additional import statement,
 	// add the additional text edits needed.
 	if cand.imp != nil {
@@ -190,6 +224,7 @@ Suffixes:
 		}
 
 		protocolEdits = append(protocolEdits, addlEdits...)
+		description = cand.imp.importPath
 		if kind != protocol.ModuleCompletion {
 			if detail != "" {
 				detail += " "
@@ -198,10 +233,15 @@ Suffixes:
 		}
 	}
 
+	// replacing suffix with conv.suffix was wrong (Issue 80268)
+	// That produced `(*[10]int)(array)` for passing an
+	// array to a function expecting an array pointer. But
+	// `(*[10]int)(array[:])` is what is wanted.
+	// (conv.suffix is always ")" or empty)
 	if cand.convertTo != nil {
 		conv := c.formatConversion(cand.convertTo)
 		prefix = conv.prefix + prefix
-		suffix = conv.suffix
+		suffix = suffix + conv.suffix
 	}
 
 	if prefix != "" {
@@ -225,9 +265,11 @@ Suffixes:
 	}
 
 	detail = strings.TrimPrefix(detail, "untyped ")
+	labelDetail = strings.TrimPrefix(labelDetail, "untyped ")
 	// override computed detail with provided detail, if something is provided.
 	if cand.detail != "" {
 		detail = cand.detail
+		labelDetail = cand.detail
 	}
 
 	// When completing right after "//" (cursor at the slashes with no space),
@@ -242,6 +284,7 @@ Suffixes:
 		InsertText:          insert,
 		AdditionalTextEdits: protocolEdits,
 		Detail:              detail,
+		LabelDetails:        labelDetails(kind, labelDetail, description),
 		Kind:                kind,
 		Score:               cand.score,
 		Depth:               len(cand.path),
@@ -387,8 +430,8 @@ func (c *completer) wantTypeParams() bool {
 
 // inferableTypeParams returns the set of type parameters
 // of sig that are constrained by (inferred from) the argument types.
-func inferableTypeParams(sig *types.Signature) map[*types.TypeParam]bool {
-	free := make(map[*types.TypeParam]bool)
+func inferableTypeParams(sig *types.Signature) set.Set[*types.TypeParam] {
+	free := make(set.Set[*types.TypeParam])
 
 	// visit adds to free all the free type parameters of t.
 	var visit func(t types.Type)
@@ -436,7 +479,7 @@ func inferableTypeParams(sig *types.Signature) map[*types.TypeParam]bool {
 				visit(field.Type())
 			}
 		case *types.TypeParam:
-			free[t] = true
+			free.Insert(t)
 		case *types.Alias:
 			visit(types.Unalias(t))
 		case *types.Named:
@@ -456,7 +499,7 @@ func inferableTypeParams(sig *types.Signature) map[*types.TypeParam]bool {
 	// Perform induction through constraints.
 restart:
 	for tp := range sig.TypeParams().TypeParams() {
-		if free[tp] {
+		if free.Contains(tp) {
 			n := len(free)
 			visit(tp.Constraint())
 			if len(free) > n {

@@ -166,9 +166,10 @@ github.com/mattn/go-colorable
 # github.com/mattn/go-isatty v0.0.24
 ## explicit; go 1.20
 github.com/mattn/go-isatty
-# github.com/modelcontextprotocol/go-sdk v1.6.0
+# github.com/modelcontextprotocol/go-sdk v1.8.0
 ## explicit; go 1.25.0
 github.com/modelcontextprotocol/go-sdk/auth
+github.com/modelcontextprotocol/go-sdk/internal/authutil
 github.com/modelcontextprotocol/go-sdk/internal/json
 github.com/modelcontextprotocol/go-sdk/internal/jsonrpc2
 github.com/modelcontextprotocol/go-sdk/internal/mcpgodebug
@@ -238,14 +239,14 @@ go.yaml.in/yaml/v2
 # go.yaml.in/yaml/v3 v3.0.5
 ## explicit; go 1.16
 go.yaml.in/yaml/v3
-# golang.org/x/crypto v0.58.0
+# golang.org/x/crypto v0.59.0
 ## explicit; go 1.26.0
 golang.org/x/crypto/acme
 golang.org/x/crypto/acme/autocert
 golang.org/x/crypto/bcrypt
 golang.org/x/crypto/blowfish
-# golang.org/x/exp/typeparams v0.0.0-20260611194520-c48552f49976
-## explicit; go 1.25.0
+# golang.org/x/exp/typeparams v0.0.0-20261113113407-e3970619a1a4
+## explicit; go 1.26.0
 golang.org/x/exp/typeparams
 # golang.org/x/mod v0.43.0
 ## explicit; go 1.26.0
@@ -253,7 +254,7 @@ golang.org/x/mod/internal/lazyregexp
 golang.org/x/mod/modfile
 golang.org/x/mod/module
 golang.org/x/mod/semver
-# golang.org/x/net v0.62.0
+# golang.org/x/net v0.63.0
 ## explicit; go 1.26.0
 golang.org/x/net/html
 golang.org/x/net/html/atom
@@ -263,8 +264,8 @@ golang.org/x/net/http2/hpack
 golang.org/x/net/idna
 golang.org/x/net/internal/httpcommon
 golang.org/x/net/internal/httpsfv
-# golang.org/x/oauth2 v0.36.0
-## explicit; go 1.25.0
+# golang.org/x/oauth2 v0.38.0
+## explicit; go 1.26.0
 golang.org/x/oauth2
 golang.org/x/oauth2/internal
 # golang.org/x/sync v0.25.0
@@ -276,7 +277,7 @@ golang.org/x/sys/cpu
 golang.org/x/sys/plan9
 golang.org/x/sys/unix
 golang.org/x/sys/windows
-# golang.org/x/telemetry v0.0.0-20261009151841-97e8ea77aa2a
+# golang.org/x/telemetry v0.0.0-20261116191925-e77a43154acb
 ## explicit; go 1.26.0
 golang.org/x/telemetry
 golang.org/x/telemetry/counter
@@ -287,20 +288,20 @@ golang.org/x/telemetry/internal/crashmonitor
 golang.org/x/telemetry/internal/mmap
 golang.org/x/telemetry/internal/telemetry
 golang.org/x/telemetry/internal/upload
-# golang.org/x/term v0.47.0
+# golang.org/x/term v0.48.0
 ## explicit; go 1.26.0
 golang.org/x/term
-# golang.org/x/text v0.43.0
+# golang.org/x/text v0.44.0
 ## explicit; go 1.26.0
 golang.org/x/text/secure/bidirule
 golang.org/x/text/transform
 golang.org/x/text/unicode/bidi
 golang.org/x/text/unicode/norm
 golang.org/x/text/unicode/runenames
-# golang.org/x/time v0.14.0
-## explicit; go 1.24.0
+# golang.org/x/time v0.16.0
+## explicit; go 1.26.0
 golang.org/x/time/rate
-# golang.org/x/tools v0.52.0
+# golang.org/x/tools v0.53.1-0.20261204192905-8cc1ff0a71e0
 ## explicit; go 1.26.0
 golang.org/x/tools/go/analysis
 golang.org/x/tools/go/analysis/passes/appends
@@ -380,6 +381,8 @@ golang.org/x/tools/internal/analysis/intconv
 golang.org/x/tools/internal/analysis/typeindex
 golang.org/x/tools/internal/astutil
 golang.org/x/tools/internal/astutil/free
+golang.org/x/tools/internal/collection/internal/fmtsort
+golang.org/x/tools/internal/collection/set
 golang.org/x/tools/internal/cursorutil
 golang.org/x/tools/internal/diff
 golang.org/x/tools/internal/diff/lcs
@@ -391,10 +394,10 @@ golang.org/x/tools/internal/event/export/otel
 golang.org/x/tools/internal/event/export/prometheus
 golang.org/x/tools/internal/event/keys
 golang.org/x/tools/internal/event/label
+golang.org/x/tools/internal/exportdata
 golang.org/x/tools/internal/facts
 golang.org/x/tools/internal/flow
 golang.org/x/tools/internal/fmtstr
-golang.org/x/tools/internal/gcimporter
 golang.org/x/tools/internal/gocommand
 golang.org/x/tools/internal/gopathwalk
 golang.org/x/tools/internal/graph
@@ -404,6 +407,7 @@ golang.org/x/tools/internal/jsonrpc2_v2
 golang.org/x/tools/internal/modindex
 golang.org/x/tools/internal/moreiters
 golang.org/x/tools/internal/moremaps
+golang.org/x/tools/internal/moreslices
 golang.org/x/tools/internal/packagepath
 golang.org/x/tools/internal/packagesinternal
 golang.org/x/tools/internal/pkgbits
@@ -416,8 +420,8 @@ golang.org/x/tools/internal/typesinternal
 golang.org/x/tools/internal/typesinternal/typeindex
 golang.org/x/tools/internal/versions
 golang.org/x/tools/refactor/satisfy
-# golang.org/x/tools/gopls v0.23.0
-## explicit; go 1.26.0
+# golang.org/x/tools/gopls v0.25.0
+## explicit; go 1.27.0
 golang.org/x/tools/gopls
 golang.org/x/tools/gopls/internal/analysis/deprecated
 golang.org/x/tools/gopls/internal/analysis/embeddirective
@@ -429,6 +433,7 @@ golang.org/x/tools/gopls/internal/analysis/infertypeargs
 golang.org/x/tools/gopls/internal/analysis/maprange
 golang.org/x/tools/gopls/internal/analysis/nonewvars
 golang.org/x/tools/gopls/internal/analysis/noresultvalues
+golang.org/x/tools/gopls/internal/analysis/ptrtoerror
 golang.org/x/tools/gopls/internal/analysis/recursiveiter
 golang.org/x/tools/gopls/internal/analysis/simplifycompositelit
 golang.org/x/tools/gopls/internal/analysis/simplifyrange
@@ -461,6 +466,7 @@ golang.org/x/tools/gopls/internal/golang/completion
 golang.org/x/tools/gopls/internal/golang/completion/snippet
 golang.org/x/tools/gopls/internal/golang/splitpkg
 golang.org/x/tools/gopls/internal/golang/stubmethods
+golang.org/x/tools/gopls/internal/govet
 golang.org/x/tools/gopls/internal/label
 golang.org/x/tools/gopls/internal/licenses
 golang.org/x/tools/gopls/internal/lsprpc
@@ -475,12 +481,10 @@ golang.org/x/tools/gopls/internal/settings
 golang.org/x/tools/gopls/internal/telemetry
 golang.org/x/tools/gopls/internal/template
 golang.org/x/tools/gopls/internal/test/integration/fake/glob
-golang.org/x/tools/gopls/internal/tool
 golang.org/x/tools/gopls/internal/util/asm
 golang.org/x/tools/gopls/internal/util/browser
 golang.org/x/tools/gopls/internal/util/bug
 golang.org/x/tools/gopls/internal/util/constraints
-golang.org/x/tools/gopls/internal/util/cursorutil
 golang.org/x/tools/gopls/internal/util/fakenet
 golang.org/x/tools/gopls/internal/util/fingerprint
 golang.org/x/tools/gopls/internal/util/frob
@@ -488,14 +492,12 @@ golang.org/x/tools/gopls/internal/util/goversion
 golang.org/x/tools/gopls/internal/util/immutable
 golang.org/x/tools/gopls/internal/util/lru
 golang.org/x/tools/gopls/internal/util/memoize
-golang.org/x/tools/gopls/internal/util/moremaps
-golang.org/x/tools/gopls/internal/util/moreslices
-golang.org/x/tools/gopls/internal/util/morestrings
 golang.org/x/tools/gopls/internal/util/pathutil
 golang.org/x/tools/gopls/internal/util/persistent
 golang.org/x/tools/gopls/internal/util/safetoken
 golang.org/x/tools/gopls/internal/util/tokeninternal
 golang.org/x/tools/gopls/internal/util/typesutil
+golang.org/x/tools/gopls/internal/util/vetfile
 golang.org/x/tools/gopls/internal/version
 golang.org/x/tools/gopls/internal/vulncheck
 golang.org/x/tools/gopls/internal/vulncheck/govulncheck
@@ -503,8 +505,8 @@ golang.org/x/tools/gopls/internal/vulncheck/osv
 golang.org/x/tools/gopls/internal/vulncheck/scan
 golang.org/x/tools/gopls/internal/vulncheck/semver
 golang.org/x/tools/gopls/internal/work
-# golang.org/x/vuln v1.4.0
-## explicit; go 1.25.0
+# golang.org/x/vuln v1.9.0
+## explicit; go 1.26.0
 golang.org/x/vuln/internal
 golang.org/x/vuln/internal/buildinfo
 golang.org/x/vuln/internal/client
@@ -561,7 +563,7 @@ gopkg.in/inf.v0
 # gopkg.in/yaml.v3 v3.0.1
 ## explicit
 gopkg.in/yaml.v3
-# honnef.co/go/tools v0.8.0-rc.1
+# honnef.co/go/tools v0.8.2
 ## explicit; go 1.26.0
 honnef.co/go/tools/analysis/callcheck
 honnef.co/go/tools/analysis/code
@@ -1098,8 +1100,8 @@ k8s.io/utils/dump
 k8s.io/utils/internal/third_party/forked/golang/net
 k8s.io/utils/net
 k8s.io/utils/ptr
-# mvdan.cc/gofumpt v0.10.0
-## explicit; go 1.25.0
+# mvdan.cc/gofumpt v0.12.0
+## explicit; go 1.26.0
 mvdan.cc/gofumpt/format
 mvdan.cc/gofumpt/internal/govendor/go/doc/comment
 mvdan.cc/gofumpt/internal/govendor/go/format

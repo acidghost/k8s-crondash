@@ -11,8 +11,7 @@ package golang
 // placeholder for a more sophisticated one.
 //
 // TODO(adonovan):
-// - rewrite using html/template.
-//   Or factor with golang.org/x/pkgsite/internal/godoc/dochtml.
+// - rewrite using html/template. No, really, let's do this.
 // - emit breadcrumbs for parent + sibling packages.
 // - list promoted methods---we have type information! (golang/go#67158)
 // - gather Example tests, following go/doc and pkgsite.
@@ -27,7 +26,6 @@ package golang
 // - move this into a new package, golang/web, and then
 //   split out the various helpers without fear of polluting
 //   the golang package namespace?
-// - show "Deprecated" chip when appropriate.
 
 import (
 	"bytes"
@@ -38,7 +36,7 @@ import (
 	"go/format"
 	"go/token"
 	"go/types"
-	"html"
+	"html/template"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -47,8 +45,8 @@ import (
 	"golang.org/x/tools/gopls/internal/cache/parsego"
 	"golang.org/x/tools/gopls/internal/protocol"
 	"golang.org/x/tools/gopls/internal/util/bug"
-	"golang.org/x/tools/gopls/internal/util/cursorutil"
 	"golang.org/x/tools/internal/astutil"
+	"golang.org/x/tools/internal/cursorutil"
 	"golang.org/x/tools/internal/stdlib"
 	"golang.org/x/tools/internal/typesinternal"
 )
@@ -118,12 +116,10 @@ func DocFragment(pkg *cache.Package, pgf *parsego.File, start, end token.Pos) (p
 	if !sym.Exported() {
 		// Unexported method of exported type?
 		if fn, ok := sym.(*types.Func); ok {
-			if recv := fn.Signature().Recv(); recv != nil {
-				_, named := typesinternal.ReceiverNamed(recv)
-				if named != nil && named.Obj().Exported() {
-					sym = named.Obj()
-					goto below
-				}
+			_, named := typesinternal.RecvBase(fn)
+			if named != nil && named.Obj().Exported() {
+				sym = named.Obj()
+				goto below
 			}
 		}
 
@@ -145,8 +141,7 @@ func DocFragment(pkg *cache.Package, pgf *parsego.File, start, end token.Pos) (p
 	// Inv: sym is field or method, or local.
 	switch sym := sym.(type) {
 	case *types.Func: // => method
-		sig := sym.Signature()
-		isPtr, named := typesinternal.ReceiverNamed(sig.Recv())
+		isPtr, named := typesinternal.RecvBase(sym)
 		if named != nil {
 			if !named.Obj().Exported() {
 				return wholePackage(sym.Pkg()) // exported method of unexported type
@@ -357,7 +352,7 @@ func PackageDocHTML(viewID string, pkg *cache.Package, web Web) ([]byte, error) 
 	}
 
 	scope := pkg.Types().Scope()
-	escape := html.EscapeString
+	escape := template.HTMLEscapeString
 
 	title := fmt.Sprintf("%s package - %s - Gopls packages",
 		pkg.Types().Name(), escape(pkg.Types().Path()))
@@ -379,6 +374,18 @@ header {
   left: 0;
   width: 100%;
   padding: 0.3em;
+}
+
+.deprecation {
+  background-color: #c6c8ca; /* pkgsite's --color-border */
+  border-radius: 0.125rem;
+  color: white;
+  font-size: 0.75rem;
+  font-weight: normal;
+  line-height: 1.375;
+  padding: 0.125rem 0.25rem;
+  text-transform: uppercase;
+  vertical-align: middle;
 }
 
 .Documentation-sinceVersion {
@@ -424,8 +431,7 @@ window.addEventListener('load', function() {
 	// option emits an <option> for the specified symbol.
 	//
 	// recvType is the apparent receiver type, which may
-	// differ from ReceiverNamed(obj.Signature.Recv).Name
-	// for promoted methods.
+	// differ from RecvBase(obj).Name for promoted methods.
 	option := func(obj types.Object, recvType string) {
 		// Render functions/methods as "(recv) Method(p1, ..., pN)".
 		fragment := obj.Name()
@@ -518,7 +524,7 @@ window.addEventListener('load', function() {
 				if fn, ok := obj.(*types.Func); ok {
 					sig := fn.Signature()
 					if sig.Recv() != nil {
-						_, named := typesinternal.ReceiverNamed(sig.Recv())
+						_, named := typesinternal.RecvBase(fn)
 						if named != nil {
 							fragment := named.Obj().Name() + "." + fn.Name()
 							return web.PkgURL(viewID, PackagePath(fn.Pkg().Path()), fragment)
@@ -574,7 +580,7 @@ window.addEventListener('load', function() {
 						emit(n.Pos())
 						pos = n.End()
 						if url := linkify(n); url != "" {
-							fmt.Fprintf(&buf, "<a class='id' href='%s'>%s</a>", url, escape(n.Name))
+							fmt.Fprintf(&buf, "<a class='id' href='%s'>%s</a>", escape(url), escape(n.Name))
 						} else {
 							buf.WriteString(escape(n.Name)) // plain
 						}
@@ -664,6 +670,31 @@ window.addEventListener('load', function() {
 		return strings.ReplaceAll(buf.String(), ", invalid type)", ", ...)")
 	}
 
+	// deprecatedHTML returns an HTML "deprecated" tag (with a
+	// leading space) if any of the doc comments contains a
+	// deprecation notice, or "" otherwise.
+	// See https://go.dev/wiki/Deprecated.
+	//
+	// (The comments are available because we use doc.PreserveAST.)
+	deprecatedHTML := func(docs ...*ast.CommentGroup) string {
+		for _, doc := range docs {
+			if astutil.Deprecation(doc) != "" {
+				return " <span class='deprecation'>deprecated</span>"
+			}
+		}
+		return ""
+	}
+
+	// typeDoc returns the doc comments of a go/doc type: that of
+	// its TypeSpec, and that of its (possibly synthetic) GenDecl.
+	typeDoc := func(t *doc.Type) []*ast.CommentGroup {
+		docs := []*ast.CommentGroup{t.Decl.Doc}
+		if len(t.Decl.Specs) == 1 {
+			docs = append(docs, t.Decl.Specs[0].(*ast.TypeSpec).Doc)
+		}
+		return docs
+	}
+
 	fmt.Fprintf(&buf, "<main>\n")
 
 	// package name
@@ -695,13 +726,13 @@ window.addEventListener('load', function() {
 	}
 	for _, fn := range docpkg.Funcs {
 		obj := scope.Lookup(fn.Name).(*types.Func)
-		fmt.Fprintf(&buf, "<li><a href='#%s'>%s</a></li>\n",
-			obj.Name(), escape(fnString(obj)))
+		fmt.Fprintf(&buf, "<li><a href='#%s'>%s</a>%s</li>\n",
+			obj.Name(), escape(fnString(obj)), deprecatedHTML(fn.Decl.Doc))
 	}
 	for _, doctype := range docpkg.Types {
 		tname := scope.Lookup(doctype.Name).(*types.TypeName)
-		fmt.Fprintf(&buf, "<li><a href='#%[1]s'>type %[1]s</a></li>\n",
-			tname.Name())
+		fmt.Fprintf(&buf, "<li><a href='#%[1]s'>type %[1]s</a>%[2]s</li>\n",
+			tname.Name(), deprecatedHTML(typeDoc(doctype)...))
 
 		if len(doctype.Funcs)+len(doctype.Methods) > 0 {
 			fmt.Fprintf(&buf, "<ul>\n")
@@ -709,16 +740,17 @@ window.addEventListener('load', function() {
 			// constructors
 			for _, docfn := range doctype.Funcs {
 				obj := scope.Lookup(docfn.Name).(*types.Func)
-				fmt.Fprintf(&buf, "<li><a href='#%s'>%s</a></li>\n",
-					docfn.Name, escape(fnString(obj)))
+				fmt.Fprintf(&buf, "<li><a href='#%s'>%s</a>%s</li>\n",
+					docfn.Name, escape(fnString(obj)), deprecatedHTML(docfn.Decl.Doc))
 			}
 			// methods
 			for _, docmethod := range doctype.Methods {
 				method, _, _ := types.LookupFieldOrMethod(tname.Type(), true, tname.Pkg(), docmethod.Name)
-				fmt.Fprintf(&buf, "<li><a href='#%s.%s'>%s</a></li>\n",
+				fmt.Fprintf(&buf, "<li><a href='#%s.%s'>%s</a>%s</li>\n",
 					doctype.Name,
 					docmethod.Name,
-					escape(fnString(method.(*types.Func))))
+					escape(fnString(method.(*types.Func))),
+					deprecatedHTML(docmethod.Decl.Doc))
 			}
 			fmt.Fprintf(&buf, "</ul>\n")
 		}
@@ -732,6 +764,11 @@ window.addEventListener('load', function() {
 			// anchors
 			for _, name := range v.Names {
 				fmt.Fprintf(&buf, "<a id='%s'></a>\n", escape(name))
+			}
+
+			// deprecation tag (if any)
+			if tag := deprecatedHTML(v.Decl.Doc); tag != "" {
+				fmt.Fprintf(&buf, "<div>%s</div>\n", strings.TrimSpace(tag))
 			}
 
 			// declaration
@@ -773,8 +810,8 @@ window.addEventListener('load', function() {
 		for _, docfn := range funcs {
 			obj := scope.Lookup(docfn.Name).(*types.Func)
 
-			fmt.Fprintf(&buf, "<h3 id='%s'>func %s %s</h3>\n",
-				docfn.Name, objHTML(pkg.FileSet(), web, obj), addedInHTML(obj))
+			fmt.Fprintf(&buf, "<h3 id='%s'>func %s%s %s</h3>\n",
+				docfn.Name, objHTML(pkg.FileSet(), web, obj), deprecatedHTML(docfn.Decl.Doc), addedInHTML(obj))
 
 			// decl: func F(params) results
 			fmt.Fprintf(&buf, "<pre class='code'>%s</pre>\n",
@@ -792,8 +829,8 @@ window.addEventListener('load', function() {
 		tname := scope.Lookup(doctype.Name).(*types.TypeName)
 
 		// title and source link
-		fmt.Fprintf(&buf, "<h3 id='%s'>type %s %s</h3>\n",
-			doctype.Name, objHTML(pkg.FileSet(), web, tname), addedInHTML(tname))
+		fmt.Fprintf(&buf, "<h3 id='%s'>type %s%s %s</h3>\n",
+			doctype.Name, objHTML(pkg.FileSet(), web, tname), deprecatedHTML(typeDoc(doctype)...), addedInHTML(tname))
 
 		// declaration
 		// TODO(adonovan): excise non-exported struct fields somehow.
@@ -812,10 +849,10 @@ window.addEventListener('load', function() {
 		// methods on T
 		for _, docmethod := range doctype.Methods {
 			method, _, _ := types.LookupFieldOrMethod(tname.Type(), true, tname.Pkg(), docmethod.Name)
-			fmt.Fprintf(&buf, "<h4 id='%s.%s'>func (%s) %s %s</h4>\n",
+			fmt.Fprintf(&buf, "<h4 id='%s.%s'>func (%s) %s%s %s</h4>\n",
 				doctype.Name, docmethod.Name,
 				docmethod.Orig, // T or *T
-				objHTML(pkg.FileSet(), web, method), addedInHTML(method))
+				objHTML(pkg.FileSet(), web, method), deprecatedHTML(docmethod.Decl.Doc), addedInHTML(method))
 
 			// decl: func (x T) M(params) results
 			fmt.Fprintf(&buf, "<pre class='code'>%s</pre>\n",
@@ -831,7 +868,9 @@ window.addEventListener('load', function() {
 	fmt.Fprintf(&buf, "<h2 id='hdr-SourceFiles'>Source files</h2>\n")
 	for _, filename := range docpkg.Filenames {
 		fmt.Fprintf(&buf, "<div class='comment'>%s</div>\n",
-			sourceLink(filepath.Base(filename), web.SrcURL(filename, 1, 1)))
+			sourceLinkHTML(
+				template.HTML(template.HTMLEscapeString(filepath.Base(filename))),
+				web.SrcURL(filename, 1, 1)))
 	}
 
 	fmt.Fprintf(&buf, "</main>\n")
