@@ -35,7 +35,7 @@ func upgradeLenses(ctx context.Context, snapshot *cache.Snapshot, fh file.Handle
 		return nil, err
 	}
 	uri := fh.URI()
-	reset := command.NewResetGoModDiagnosticsCommand("Reset go.mod diagnostics", command.ResetGoModDiagnosticsArgs{URIArg: command.URIArg{URI: uri}})
+	reset := command.NewResetGoModDiagnosticsCommand("Reset go.mod diagnostics", command.ResetGoModDiagnosticsArgs{URI: uri})
 	// Put the `Reset go.mod diagnostics` codelens on the module statement.
 	modrng, err := moduleStmtRange(fh, pm)
 	if err != nil {
@@ -62,7 +62,9 @@ func upgradeLenses(ctx context.Context, snapshot *cache.Snapshot, fh file.Handle
 	upgradeDirect := command.NewUpgradeDependencyCommand("Upgrade direct dependencies", command.DependencyArgs{
 		URI:        uri,
 		AddRequire: false,
-		GoCmdArgs:  append([]string{"-d"}, requires...),
+		// A module path may begin with a dash, so the paths must be
+		// preceded by "--" lest they be interpreted as flags.
+		GoCmdArgs: append([]string{"-d", "--"}, requires...),
 	})
 
 	// Put the upgrade code lenses above the first require block or statement.

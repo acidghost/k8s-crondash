@@ -7,7 +7,6 @@ package cache
 // This file defines gopls' driver for modular static analysis (go/analysis).
 
 import (
-	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/gob"
@@ -42,13 +41,14 @@ import (
 	"golang.org/x/tools/gopls/internal/settings"
 	"golang.org/x/tools/gopls/internal/util/bug"
 	"golang.org/x/tools/gopls/internal/util/frob"
-	"golang.org/x/tools/gopls/internal/util/moremaps"
 	"golang.org/x/tools/gopls/internal/util/persistent"
 	"golang.org/x/tools/gopls/internal/util/safetoken"
 	"golang.org/x/tools/internal/analysis/driverutil"
 	"golang.org/x/tools/internal/astutil"
+	"golang.org/x/tools/internal/collection/set"
 	"golang.org/x/tools/internal/event"
 	"golang.org/x/tools/internal/facts"
+	"golang.org/x/tools/internal/moremaps"
 )
 
 /*
@@ -496,53 +496,16 @@ func (an *analysisNode) summaryHash() file.Hash {
 	return an._summaryHash
 }
 
-// analyzeSummary is a gob-serializable summary of successfully
+// analyzeSummary is a frob-serializable summary of successfully
 // applying a list of analyzers to a package.
 type analyzeSummary struct {
 	Compiles bool      // transitively free of list/parse/type errors
 	Actions  actionMap // maps analyzer stablename to analysis results (*actionSummary)
 }
 
-// actionMap defines a stable Gob encoding for a map.
-// TODO(adonovan): generalize and move to a library when we can use generics.
 type actionMap map[string]*actionSummary
 
-var (
-	_ gob.GobEncoder = (actionMap)(nil)
-	_ gob.GobDecoder = (*actionMap)(nil)
-)
-
-type actionsMapEntry struct {
-	K string
-	V *actionSummary
-}
-
-func (m actionMap) GobEncode() ([]byte, error) {
-	entries := make([]actionsMapEntry, 0, len(m))
-	for k, v := range m {
-		entries = append(entries, actionsMapEntry{k, v})
-	}
-	sort.Slice(entries, func(i, j int) bool {
-		return entries[i].K < entries[j].K
-	})
-	var buf bytes.Buffer
-	err := gob.NewEncoder(&buf).Encode(entries)
-	return buf.Bytes(), err
-}
-
-func (m *actionMap) GobDecode(data []byte) error {
-	var entries []actionsMapEntry
-	if err := gob.NewDecoder(bytes.NewReader(data)).Decode(&entries); err != nil {
-		return err
-	}
-	*m = make(actionMap, len(entries))
-	for _, e := range entries {
-		(*m)[e.K] = e.V
-	}
-	return nil
-}
-
-// actionSummary is a gob-serializable summary of one possibly failed analysis action.
+// actionSummary is a frob-serializable summary of one possibly failed analysis action.
 // If Err is non-empty, the other fields are undefined.
 type actionSummary struct {
 	Facts       []byte    // the encoded facts.Set
@@ -739,7 +702,7 @@ func (an *analysisNode) typeCheck(ctx context.Context) (*analysisPackage, error)
 
 	// The fact decoder needs a means to look up a Package by path.
 	pkgLookup := typesLookup(ppkg.Types())
-	factsDecoder := facts.NewDecoderFunc(ppkg.Types(), func(path string) *types.Package {
+	factsDecoder := facts.NewDecoder(ppkg.Types(), func(path string) *types.Package {
 		// Note: Decode is called concurrently, and thus so is this function.
 
 		// Does the fact relate to a package reachable through imports?
@@ -1156,12 +1119,11 @@ func AnalyzerRunTimes() []LabelDuration {
 // requiredAnalyzers returns the transitive closure of required analyzers in preorder.
 func requiredAnalyzers(analyzers []*analysis.Analyzer) []*analysis.Analyzer {
 	var result []*analysis.Analyzer
-	seen := make(map[*analysis.Analyzer]bool)
+	seen := make(set.Set[*analysis.Analyzer])
 	var visitAll func([]*analysis.Analyzer)
 	visitAll = func(analyzers []*analysis.Analyzer) {
 		for _, a := range analyzers {
-			if !seen[a] {
-				seen[a] = true
+			if seen.Insert(a) {
 				result = append(result, a)
 				visitAll(a.Requires)
 			}

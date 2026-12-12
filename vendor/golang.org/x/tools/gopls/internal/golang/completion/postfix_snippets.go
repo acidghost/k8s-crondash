@@ -21,6 +21,7 @@ import (
 	"golang.org/x/tools/gopls/internal/golang/completion/snippet"
 	"golang.org/x/tools/gopls/internal/protocol"
 	"golang.org/x/tools/gopls/internal/util/safetoken"
+	"golang.org/x/tools/internal/collection/set"
 	"golang.org/x/tools/internal/event"
 	"golang.org/x/tools/internal/imports"
 	"golang.org/x/tools/internal/typesinternal"
@@ -77,8 +78,9 @@ type postfixTmplArgs struct {
 	snip           snippet.Builder
 	importIfNeeded func(pkgPath string, scope *types.Scope) (name string, edits []protocol.TextEdit, err error)
 	edits          []protocol.TextEdit
+	paths          []string // import paths the edits add
 	qual           types.Qualifier
-	varNames       map[string]bool
+	varNames       set.Set[string]
 	placeholders   bool
 	currentTabStop int
 }
@@ -398,6 +400,9 @@ func (a *postfixTmplArgs) Import(path string) (string, error) {
 		return "", fmt.Errorf("couldn't import %q: %w", path, err)
 	}
 	a.edits = append(a.edits, edits...)
+	if len(edits) > 0 {
+		a.paths = append(a.paths, path)
+	}
 
 	return name, nil
 }
@@ -497,13 +502,13 @@ func (a *postfixTmplArgs) VarName(t types.Type, nonNamedDefault string) string {
 
 	uniqueName := name
 	for i := 2; ; i++ {
-		if s, _ := a.scope.LookupParent(uniqueName, token.NoPos); s == nil && !a.varNames[uniqueName] {
+		if s, _ := a.scope.LookupParent(uniqueName, token.NoPos); s == nil && !a.varNames.Contains(uniqueName) {
 			break
 		}
 		uniqueName = fmt.Sprintf("%s%d", name, i)
 	}
 
-	a.varNames[uniqueName] = true
+	a.varNames.Insert(uniqueName)
 
 	return uniqueName
 }
@@ -520,7 +525,7 @@ func (c *completer) addPostfixSnippetCandidates(ctx context.Context, sel *ast.Se
 	}
 
 	selType := c.pkg.TypesInfo().TypeOf(sel.X)
-	if selType == nil {
+	if selType == nil || selType == types.Typ[types.Invalid] {
 		return
 	}
 
@@ -606,7 +611,7 @@ func (c *completer) addPostfixSnippetCandidates(ctx context.Context, sel *ast.Se
 			qual:           c.qual,
 			importIfNeeded: c.importIfNeeded,
 			scope:          scope,
-			varNames:       make(map[string]bool),
+			varNames:       make(set.Set[string]),
 			placeholders:   c.opts.placeholders,
 		}
 
@@ -634,6 +639,7 @@ func (c *completer) addPostfixSnippetCandidates(ctx context.Context, sel *ast.Se
 			Kind:                protocol.SnippetCompletion,
 			snippet:             &tmplArgs.snip,
 			AdditionalTextEdits: append(edits, tmplArgs.edits...),
+			LabelDetails:        labelDetails(protocol.SnippetCompletion, "", strings.Join(tmplArgs.paths, ", ")),
 		})
 	}
 }

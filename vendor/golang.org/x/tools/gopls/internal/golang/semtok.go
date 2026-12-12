@@ -22,6 +22,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"golang.org/x/tools/gopls/internal/cache"
 	"golang.org/x/tools/gopls/internal/cache/metadata"
@@ -32,6 +34,7 @@ import (
 	"golang.org/x/tools/gopls/internal/util/bug"
 	"golang.org/x/tools/gopls/internal/util/safetoken"
 	"golang.org/x/tools/internal/astutil"
+	"golang.org/x/tools/internal/collection/set"
 	"golang.org/x/tools/internal/event"
 	"golang.org/x/tools/internal/fmtstr"
 )
@@ -168,29 +171,43 @@ var docLinkRegex = regexp.MustCompile(`\[\*?([\pL_][\pL_0-9]*(\.[\pL_][\pL_0-9]*
 // findDocLinkIndices finds the indices of the doc links in the line.
 // It will ignore the url link, e.g. "[go]: https://go.dev".
 // For a invalid url link, it would be considered as a doc link, e.g. "[go]: h://go.dev".
+//
+// As in go/doc/comment, a doc link must be both preceded and followed
+// by punctuation, spaces, tabs, or the start or end of a line, so that
+// (for example) "G[T]" and "map[K]V" do not contain doc links.
+// See https://go.dev/doc/comment#doclinks.
 func findDocLinkIndices(line string) [][]int {
 	indices := docLinkRegex.FindAllStringSubmatchIndex(line, -1)
-
-	ret := slices.DeleteFunc(
+	return slices.DeleteFunc(
 		indices,
 		func(index []int) bool {
-			// end is the end index of the first submatch, which is the next pos of ']'
-			end := index[1]
-
-			if end < len(line) && line[end] == ':' {
-				url := strings.TrimSpace(line[end+1:])
-				before, _, found := strings.Cut(url, "://")
-				if found && isScheme(before) {
-					// Valid URL, skip this match
-					return true
+			start, end := index[0], index[1] // indices surrounding "[...]"
+			if start > 0 {
+				if r, _ := utf8.DecodeLastRuneInString(line[:start]); !isDocLinkDelim(r) {
+					return true // reject: not preceded by punctuation or space
 				}
 			}
-
-			return false
+			if end < len(line) {
+				if r, _ := utf8.DecodeRuneInString(line[end:]); !isDocLinkDelim(r) {
+					return true // reject: not followed by punctuation or space
+				}
+				if line[end] == ':' {
+					url := strings.TrimSpace(line[end+1:])
+					before, _, found := strings.Cut(url, "://")
+					if found && isScheme(before) {
+						return true // reject: is a link with a valid URL
+					}
+				}
+			}
+			return false // retain
 		},
 	)
+}
 
-	return ret
+// isDocLinkDelim reports whether r may precede or follow a doc link.
+// It matches the logic of (*go/doc/comment.parseDoc).docLink.
+func isDocLinkDelim(r rune) bool {
+	return unicode.IsPunct(r) || r == ' ' || r == '\t' || r == '\n'
 }
 
 // isScheme reports whether s is a recognized URL scheme.
@@ -554,10 +571,7 @@ func (tv *tokenVisitor) formatString(lit *ast.BasicLit) bool {
 		if op.Verb.Verb == '%' {
 			continue
 		}
-		rng, err := astutil.RangeInStringLiteral(lit, op.Range.Start, op.Range.End)
-		if err != nil {
-			return false
-		}
+		rng := astutil.RangeInStringLiteral(lit, op.Range.Start, op.Range.End)
 		// Report literal substring.
 		tv.token(pos, int(rng.Start-pos), semtok.TokString)
 		// Report formatting directive.
@@ -960,7 +974,7 @@ func (tv *tokenVisitor) errorf(format string, args ...any) {
 	event.Error(tv.ctx, tv.strStack(), errors.New(msg))
 }
 
-var godirectives = map[string]struct{}{
+var godirectives = set.Set[string]{
 	// https://pkg.go.dev/cmd/compile
 	"noescape":       {},
 	"uintptrescapes": {},
@@ -983,7 +997,7 @@ func (tv *tokenVisitor) godirective(c *ast.Comment) {
 	// First check if '//go:directive args...' is a valid directive.
 	directive, args, _ := strings.Cut(c.Text, " ")
 	kind, _ := strings.CutPrefix(directive, "//go:")
-	if _, ok := godirectives[kind]; !ok {
+	if !godirectives.Contains(kind) {
 		// Unknown 'go:' directive.
 		tv.token(c.Pos(), len(c.Text), semtok.TokComment)
 		return

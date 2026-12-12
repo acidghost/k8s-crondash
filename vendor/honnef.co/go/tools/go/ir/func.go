@@ -398,6 +398,7 @@ func (f *Function) finishBody() {
 	optimizeBlocks(f)
 	buildReferrers(f)
 	buildDomTree(f)
+	buildSCCs(f)
 
 	if f.Prog.mode&NaiveForm == 0 {
 		for lift(f) {
@@ -405,6 +406,33 @@ func (f *Function) finishBody() {
 		if doSimplifyConstantCompositeValues {
 			for simplifyConstantCompositeValues(f) {
 			}
+		}
+	}
+
+	if f.debugInfo() {
+		// Turn debug references into a map
+		f.exprToValue = map[ast.Expr]struct {
+			v      Value
+			isAddr bool
+		}{}
+		for _, b := range f.Blocks {
+			newInstrs := b.Instrs[:0]
+			for _, instr := range b.Instrs {
+				if instr, ok := instr.(*debugRef); ok {
+					if refs := instr.X.Referrers(); refs != nil {
+						*refs = removeInstr(*refs, instr)
+					}
+					if _, ok := f.exprToValue[instr.Expr]; !ok {
+						f.exprToValue[instr.Expr] = struct {
+							v      Value
+							isAddr bool
+						}{instr.X, instr.IsAddr}
+					}
+					continue
+				}
+				newInstrs = append(newInstrs, instr)
+			}
+			b.Instrs = newInstrs
 		}
 	}
 
@@ -417,6 +445,12 @@ func (f *Function) finishBody() {
 
 	// clear out other function state (keep consistent with buildParamsOnly)
 	f.subst = nil
+
+	// Release the package's type information, unless
+	// instances of f will later be built from it.
+	if !f.isGenericOrigin() {
+		f.info = nil
+	}
 
 	numberNodes(f)
 }
@@ -905,4 +939,11 @@ func returnExit(fn *Function, source ast.Node) *exit {
 	}
 	fn.exits = append(fn.exits, e)
 	return e
+}
+
+// isGenericOrigin reports whether f is an uninstantiated generic
+// function or a method of an uninstantiated generic type.
+func (f *Function) isGenericOrigin() bool {
+	return (f.typeparams.Len() > 0 && len(f.typeargs) == 0) ||
+		(f.recvtypeparams.Len() > 0 && len(f.recvtypeargs) == 0)
 }

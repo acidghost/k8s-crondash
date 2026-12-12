@@ -71,10 +71,11 @@ import (
 	"golang.org/x/tools/gopls/internal/file"
 	"golang.org/x/tools/gopls/internal/protocol"
 	"golang.org/x/tools/gopls/internal/util/bug"
-	"golang.org/x/tools/gopls/internal/util/cursorutil"
 	"golang.org/x/tools/gopls/internal/util/pathutil"
 	"golang.org/x/tools/gopls/internal/util/safetoken"
 	"golang.org/x/tools/internal/astutil"
+	"golang.org/x/tools/internal/collection/set"
+	"golang.org/x/tools/internal/cursorutil"
 	"golang.org/x/tools/internal/diff"
 	"golang.org/x/tools/internal/event"
 	"golang.org/x/tools/internal/typesinternal"
@@ -86,7 +87,7 @@ import (
 // syntax package.
 type renamer struct {
 	pkg                *cache.Package        // the syntax package in which the renaming is applied
-	objsToUpdate       map[types.Object]bool // records progress of calls to check
+	objsToUpdate       set.Set[types.Object] // records progress of calls to check
 	conflicts          []string
 	from, to           string
 	satisfyConstraints map[satisfy.Constraint]bool
@@ -255,14 +256,14 @@ func nameBlankParams(ftype *ast.FuncType) *ast.FuncType {
 	ftype = astutil.CloneNode(ftype)
 
 	// First, collect existing names.
-	scope := make(map[string]bool)
-	for name := range astutil.FlatFields(ftype.Params) {
+	scope := make(set.Set[string])
+	for name := range astutil.Fields(ftype.Params) {
 		if name != nil {
-			scope[name.Name] = true
+			scope.Insert(name.Name)
 		}
 	}
 	blanks := 0
-	for name, field := range astutil.FlatFields(ftype.Params) {
+	for name, field := range astutil.Fields(ftype.Params) {
 		if name == nil {
 			name = ast.NewIdent("_")
 			field.Names = append(field.Names, name) // ok to append
@@ -271,7 +272,7 @@ func nameBlankParams(ftype *ast.FuncType) *ast.FuncType {
 			for {
 				newName := fmt.Sprintf("_%d", blanks)
 				blanks++
-				if !scope[newName] {
+				if !scope.Contains(newName) {
 					name.Name = newName
 					break
 				}
@@ -305,11 +306,11 @@ func renameFuncSignature(ctx context.Context, pkg *cache.Package, pgf *parsego.F
 		return nil, fmt.Errorf("changing results not yet supported (got %d results, want %d)", got, want)
 	}
 	var resultTypes []string
-	for _, field := range astutil.FlatFields(ftyp.Results) {
+	for _, field := range astutil.Fields(ftyp.Results) {
 		resultTypes = append(resultTypes, FormatNode(token.NewFileSet(), field.Type))
 	}
 	resultIndex := 0
-	for _, field := range astutil.FlatFields(newType.Results) {
+	for _, field := range astutil.Fields(newType.Results) {
 		if FormatNode(token.NewFileSet(), field.Type) != resultTypes[resultIndex] {
 			return nil, fmt.Errorf("changing results not yet supported")
 		}
@@ -321,7 +322,7 @@ func renameFuncSignature(ctx context.Context, pkg *cache.Package, pgf *parsego.F
 		typ string
 	}
 	oldParams := make(map[string]paramInfo)
-	for name, field := range astutil.FlatFields(ftyp.Params) {
+	for name, field := range astutil.Fields(ftyp.Params) {
 		oldParams[name.Name] = paramInfo{
 			idx: len(oldParams),
 			typ: types.ExprString(field.Type),
@@ -329,7 +330,7 @@ func renameFuncSignature(ctx context.Context, pkg *cache.Package, pgf *parsego.F
 	}
 
 	var newParams []int
-	for name, field := range astutil.FlatFields(newType.Params) {
+	for name, field := range astutil.Fields(newType.Params) {
 		if name == nil {
 			return nil, fmt.Errorf("need named fields")
 		}
@@ -611,6 +612,15 @@ func renameOrdinary(ctx context.Context, snapshot *cache.Snapshot, uri protocol.
 		targets = []objectAt{{obj, cur}}
 	}
 
+	// A field selected from an instantiated generic type is represented by a
+	// synthetic *types.Var. Normalize it to the declared field so that a rename
+	// initiated at the selection updates the declaration too (golang/go#80542).
+	for i := range targets {
+		if field, ok := targets[i].obj.(*types.Var); ok && field.IsField() {
+			targets[i].obj = field.Origin()
+		}
+	}
+
 	// Pick a representative object arbitrarily.
 	// (All share the same name, pos, and kind.)
 	obj, node := targets[0].obj, targets[0].cur.Node()
@@ -654,8 +664,6 @@ func renameOrdinary(ctx context.Context, snapshot *cache.Snapshot, uri protocol.
 		case *types.Func:
 			obj = obj0.Origin()
 		case *types.Var:
-			// TODO(adonovan): do vars need the origin treatment too? (issue #58462)
-
 			// Function parameter and result vars that are (unusually)
 			// capitalized are technically exported, even though they
 			// cannot be referenced, because they may affect downstream
@@ -697,17 +705,10 @@ func renameOrdinary(ctx context.Context, snapshot *cache.Snapshot, uri protocol.
 		// intent for the broader renaming; renaming a use of
 		// the receiver effects only the local renaming.
 		if id, ok := cur.Node().(*ast.Ident); ok && id.Pos() == obj.Pos() {
-			// enclosing func
-			if decl, _ := cursorutil.FirstEnclosing[*ast.FuncDecl](cur); decl != nil {
-				if decl.Recv != nil &&
-					len(decl.Recv.List) > 0 &&
-					len(decl.Recv.List[0].Names) > 0 {
-					recv := pkg.TypesInfo().Defs[decl.Recv.List[0].Names[0]]
-					if recv == obj {
-						// TODO(adonovan): simplify the above 7 lines to
-						// to "if obj.(*Var).Kind==Recv" in go1.25.
-						renameReceivers(pkg, recv.(*types.Var), newName, editMap)
-					}
+			if v, ok := obj.(*types.Var); ok && v.Kind() == types.RecvVar {
+				if decl, _ := cursorutil.FirstEnclosing[*ast.FuncDecl](cur); decl != nil {
+					method := pkg.TypesInfo().Defs[decl.Name].(*types.Func)
+					renameReceivers(pkg, method, newName, editMap)
 				}
 			}
 		}
@@ -772,24 +773,24 @@ func renameOrdinary(ctx context.Context, snapshot *cache.Snapshot, uri protocol.
 }
 
 // renameReceivers renames all receivers of methods of the same named
-// type as recv. The edits of each successful renaming are added to
+// type as method. The edits of each successful renaming are added to
 // editMap; the failed ones are quietly discarded.
-func renameReceivers(pkg *cache.Package, recv *types.Var, newName string, editMap map[protocol.DocumentURI][]diff.Edit) {
-	_, named := typesinternal.ReceiverNamed(recv)
+func renameReceivers(pkg *cache.Package, method *types.Func, newName string, editMap map[protocol.DocumentURI][]diff.Edit) {
+	_, named := typesinternal.RecvBase(method)
 	if named == nil {
 		return
 	}
 
 	// Find receivers of other methods of the same named type.
 	for m := range named.Origin().Methods() {
-		recv2 := m.Signature().Recv()
-		if recv2 == recv {
+		if m == method {
 			continue // don't re-rename original receiver
 		}
-		if recv2.Name() == newName {
+		recv := m.Signature().Recv()
+		if recv.Name() == newName {
 			continue // no renaming needed
 		}
-		editMap2, _, err := renameObjects(newName, pkg, recv2)
+		editMap2, _, err := renameObjects(newName, pkg, recv)
 		if err != nil {
 			continue // ignore secondary failures
 		}
@@ -884,7 +885,7 @@ func renameExported(pkgs []*cache.Package, declPkgPath PackagePath, declObjPath 
 	// Or we could decide that the logic below is fast enough not
 	// to need parallelism. In small measurements so far the
 	// type-checking step is about 95% and the renaming only 5%.
-	targets := map[target]bool{{declPkgPath, declObjPath}: true}
+	targets := set.Of(target{declPkgPath, declObjPath})
 
 	// Apply the renaming operation to each package.
 	allEdits := make(map[protocol.DocumentURI][]diff.Edit)
@@ -935,7 +936,7 @@ func renameExported(pkgs []*cache.Package, declPkgPath PackagePath, declObjPath 
 				continue // not exported
 			}
 			target := target{PackagePath(obj.Pkg().Path()), objpath}
-			targets[target] = true
+			targets.Insert(target)
 
 			// TODO(adonovan): methods requires dynamic
 			// programming of the product targets x
@@ -1333,10 +1334,10 @@ func renameImports(ctx context.Context, snapshot *cache.Snapshot, mp *metadata.P
 // consequence of the requested renamings.
 //
 // It returns an error if the renaming would cause a conflict.
-func renameObjects(newName string, pkg *cache.Package, targets ...types.Object) (map[protocol.DocumentURI][]diff.Edit, map[types.Object]bool, error) {
+func renameObjects(newName string, pkg *cache.Package, targets ...types.Object) (map[protocol.DocumentURI][]diff.Edit, set.Set[types.Object], error) {
 	r := renamer{
 		pkg:          pkg,
-		objsToUpdate: make(map[types.Object]bool),
+		objsToUpdate: make(set.Set[types.Object]),
 		from:         targets[0].Name(),
 		to:           newName,
 	}
@@ -1538,11 +1539,7 @@ func (r *renamer) updateCommentDocLinks() (map[protocol.DocumentURI][]diff.Edit,
 			if !isFunc {
 				continue
 			}
-			recv := obj.Signature().Recv()
-			if recv == nil {
-				continue
-			}
-			_, named := typesinternal.ReceiverNamed(recv)
+			_, named := typesinternal.RecvBase(obj)
 			if named == nil {
 				continue
 			}

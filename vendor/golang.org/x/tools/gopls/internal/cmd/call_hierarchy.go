@@ -11,12 +11,11 @@ import (
 	"strings"
 
 	"golang.org/x/tools/gopls/internal/protocol"
-	"golang.org/x/tools/gopls/internal/tool"
 )
 
 // callHierarchy implements the callHierarchy verb for gopls.
 type callHierarchy struct {
-	app *Application
+	app *application
 }
 
 func (c *callHierarchy) Name() string      { return "call_hierarchy" }
@@ -36,7 +35,7 @@ Example:
 
 func (c *callHierarchy) Run(ctx context.Context, args ...string) error {
 	if len(args) != 1 {
-		return tool.CommandLineErrorf("call_hierarchy expects 1 argument (position)")
+		return commandLineErrorf("call_hierarchy expects 1 argument (position)")
 	}
 
 	cli, _, err := c.app.connect(ctx)
@@ -109,7 +108,7 @@ func (c *callHierarchy) Run(ctx context.Context, args ...string) error {
 
 // callItemPrintString returns a protocol.CallHierarchyItem object represented as a string.
 // item and call ranges (protocol.Range) are converted to user friendly spans (1-indexed).
-func callItemPrintString(ctx context.Context, cli *client, item protocol.CallHierarchyItem, callsURI protocol.DocumentURI, calls []protocol.Range) (string, error) {
+func callItemPrintString(ctx context.Context, cli *cli, item protocol.CallHierarchyItem, callsURI protocol.DocumentURI, calls []protocol.Range) (string, error) {
 	itemFile, err := cli.openFile(ctx, item.URI)
 	if err != nil {
 		return "", err
