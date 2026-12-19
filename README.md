@@ -43,6 +43,19 @@ All settings are configurable via CLI flags, environment variables, or Helm valu
 | `CRONDASH_REFRESH_INTERVAL` | `--refresh-interval` | `5` | `env.refreshInterval` | Auto-refresh interval in seconds |
 | `CRONDASH_JOB_HISTORY_LIMIT` | `--job-history-limit` | `5` | `env.jobHistoryLimit` | Max child jobs to fetch per CronJob |
 
+### Use an existing Secret (Helm)
+
+Set `auth.existingSecret` to the name of a Secret in the release namespace with
+keys `CRONDASH_AUTH_USERNAME` and `CRONDASH_AUTH_PASSWORD`:
+
+```bash
+helm install k8s-crondash deploy/charts/k8s-crondash \
+  --set auth.existingSecret=crondash-credentials
+```
+
+When set, the chart does not create a Secret and ignores `auth.username` and
+`auth.password`.
+
 ### Namespace scoping (Helm)
 
 The `env.namespace` value controls both RBAC scope and the `NAMESPACE` env var:

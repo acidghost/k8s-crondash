@@ -34,8 +34,15 @@ spec:
           envFrom:
             - configMapRef:
                 name: {{ include "k8s-crondash.name" . }}
-            - secretRef:
-                name: {{ include "k8s-crondash.name" . }}
+          env:
+            {{- $authSecret := default (include "k8s-crondash.name" .) .Values.auth.existingSecret }}
+            {{- range $key := list "CRONDASH_AUTH_USERNAME" "CRONDASH_AUTH_PASSWORD" }}
+            - name: {{ $key }}
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $authSecret | quote }}
+                  key: {{ $key }}
+            {{- end }}
           livenessProbe:
             {{- toYaml .Values.livenessProbe | nindent 12 }}
           readinessProbe:

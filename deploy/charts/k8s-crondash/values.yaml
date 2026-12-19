@@ -15,6 +15,9 @@ rbac:
   create: true
 
 auth:
+  # Name of a Secret in the release namespace with CRONDASH_AUTH_USERNAME and
+  # CRONDASH_AUTH_PASSWORD keys. When set, username and password are ignored.
+  existingSecret: ""
   username: ""
   password: ""
 
