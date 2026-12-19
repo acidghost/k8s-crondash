@@ -83,7 +83,7 @@ vendor:
 
 fmt:
     go tool templ fmt .
-    go fmt ./...
+    golangci-lint fmt
 
 lint:
     golangci-lint run
