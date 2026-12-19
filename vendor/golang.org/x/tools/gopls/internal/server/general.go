@@ -16,6 +16,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	runtimedebug "runtime/debug"
 	"slices"
 	"sort"
 	"strings"
@@ -34,10 +35,11 @@ import (
 	"golang.org/x/tools/gopls/internal/telemetry"
 	"golang.org/x/tools/gopls/internal/util/bug"
 	"golang.org/x/tools/gopls/internal/util/goversion"
-	"golang.org/x/tools/gopls/internal/util/moremaps"
-	"golang.org/x/tools/gopls/internal/util/moreslices"
+	"golang.org/x/tools/internal/collection/set"
 	"golang.org/x/tools/internal/event"
 	"golang.org/x/tools/internal/jsonrpc2"
+	"golang.org/x/tools/internal/moremaps"
+	"golang.org/x/tools/internal/moreslices"
 )
 
 func (s *server) Initialize(ctx context.Context, params *protocol.ParamInitialize) (*protocol.InitializeResult, error) {
@@ -71,9 +73,7 @@ func (s *server) Initialize(ctx context.Context, params *protocol.ParamInitializ
 	}
 	options.ForClientCapabilities(params.ClientInfo, params.Capabilities)
 
-	if options.MaxFileCacheBytes > 0 {
-		filecache.SetBudget(options.MaxFileCacheBytes)
-	}
+	updateGlobalOptions(options)
 
 	if options.ShowBugReports {
 		// Report the next bug that occurs on the server.
@@ -95,7 +95,9 @@ func (s *server) Initialize(ctx context.Context, params *protocol.ParamInitializ
 			}}
 		}
 	}
+	s.stateMu.Lock()
 	s.pendingFolders = append(s.pendingFolders, folders...)
+	s.stateMu.Unlock()
 
 	var codeActionProvider any = true
 	if ca := params.Capabilities.TextDocument.CodeAction; len(ca.CodeActionLiteralSupport.CodeActionKind.ValueSet) > 0 {
@@ -277,6 +279,17 @@ func (s *server) Initialize(ctx context.Context, params *protocol.ParamInitializ
 	}, nil
 }
 
+// updateGlobalOptions updates process-wide settings
+// received by a DidChangeConfiguration or Initialize request.
+func updateGlobalOptions(options *settings.Options) {
+	if options.MaxFileCacheBytes > 0 {
+		filecache.SetBudget(options.MaxFileCacheBytes)
+	}
+	if options.MemoryLimit > 0 {
+		runtimedebug.SetMemoryLimit(options.MemoryLimit)
+	}
+}
+
 func (s *server) Initialized(ctx context.Context, params *protocol.InitializedParams) error {
 	ctx, done := event.Start(ctx, "server.Initialized")
 	defer done()
@@ -287,16 +300,17 @@ func (s *server) Initialized(ctx context.Context, params *protocol.InitializedPa
 		return fmt.Errorf("%w: initialized called while server in %v state", jsonrpc2.ErrInvalidRequest, s.state)
 	}
 	s.state = serverInitialized
+	notifications := s.notifications
+	s.notifications = nil
+	pendingFolders := s.pendingFolders
+	s.pendingFolders = nil
 	s.stateMu.Unlock()
 
-	for _, not := range s.notifications {
+	for _, not := range notifications {
 		s.client.ShowMessage(ctx, not) // ignore error
 	}
-	s.notifications = nil
 
-	s.addFolders(ctx, s.pendingFolders)
-
-	s.pendingFolders = nil
+	s.addFolders(ctx, pendingFolders)
 	s.checkViewGoVersions()
 
 	var registrations []protocol.Registration
@@ -515,7 +529,7 @@ func (s *server) updateWatchedDirectories(ctx context.Context) error {
 // updateServerSideWatcher synchronizes the file watcher's lifecycle with the
 // current session settings (creating, replacing, or closing it as needed)
 // and updates the directories it monitors based on the provided patterns.
-func (s *server) updateServerSideWatcher(ctx context.Context, patterns map[protocol.RelativePattern]unit) error {
+func (s *server) updateServerSideWatcher(ctx context.Context, patterns set.Set[protocol.RelativePattern]) error {
 	wantMode := s.Options().FileWatcher
 	s.fileWatcherMu.Lock()
 	defer s.fileWatcherMu.Unlock()
@@ -537,15 +551,8 @@ func (s *server) updateServerSideWatcher(ctx context.Context, patterns map[proto
 		// TODO(hxjiang): ensure gopls don't process events after shutdown.
 		watcherCtx := context.WithoutCancel(ctx)
 		onChange := func(events []protocol.FileEvent) {
-			modifications := make([]file.Modification, len(events))
-			for i, e := range events {
-				modifications[i] = file.Modification{
-					URI:    e.URI,
-					Action: changeTypeToFileAction(e.Type),
-					OnDisk: true,
-				}
-			}
-			if err := s.didModifyFiles(watcherCtx, FromDidChangeWatchedFiles, modifications...); err != nil {
+			modifications := file.EventsToModifications(events)
+			if err := s.didModifyFiles(watcherCtx, FromDidChangeWatchedFiles, modifications...); err != nil && !errors.Is(err, cache.ErrSessionShutdown) {
 				event.Error(watcherCtx, "failed to process file changes", err)
 			}
 		}
@@ -561,10 +568,10 @@ func (s *server) updateServerSideWatcher(ctx context.Context, patterns map[proto
 	}
 
 	// Inv: s.fileWatcher.Mode() == want
-	dirs := make(map[string]struct{})
+	dirs := make(set.Set[string])
 	for pattern := range patterns {
 		if pattern.BaseURI != "" {
-			dirs[pattern.BaseURI.Path()] = struct{}{}
+			dirs.Insert(pattern.BaseURI.Path())
 		}
 	}
 	for dir := range dirs {
@@ -583,7 +590,7 @@ func watchedFilesCapabilityID(id int) string {
 // registerWatchedDirectoriesLocked sends the workspace/didChangeWatchedFiles
 // registrations to the client and updates s.watchedDirectories.
 // The caller must not subsequently mutate patterns.
-func (s *server) registerWatchedDirectoriesLocked(ctx context.Context, patterns map[protocol.RelativePattern]unit) error {
+func (s *server) registerWatchedDirectoriesLocked(ctx context.Context, patterns set.Set[protocol.RelativePattern]) error {
 	if !s.Options().DynamicWatchedFilesSupported {
 		return nil
 	}
@@ -715,11 +722,13 @@ func (s *server) fetchFolderOptions(ctx context.Context, folder protocol.Documen
 
 func (s *server) eventuallyShowMessage(ctx context.Context, msg *protocol.ShowMessageParams) {
 	s.stateMu.Lock()
-	defer s.stateMu.Unlock()
 	if s.state == serverInitialized {
+		s.stateMu.Unlock()
 		_ = s.client.ShowMessage(ctx, msg) // ignore error
+		return
 	}
 	s.notifications = append(s.notifications, msg)
+	s.stateMu.Unlock()
 }
 
 func (s *server) handleOptionResult(ctx context.Context, applied []telemetry.CounterPath, optionErrors []error) {
@@ -781,10 +790,23 @@ func (s *server) Shutdown(ctx context.Context) error {
 		event.Log(ctx, "server shutdown without initialization")
 	}
 	if s.state != serverShutDown {
-		// Wait for the webserver (if any) to finish.
+		// Wait for the webserver (if any) to finish, and prevent future [server.getWeb]
+		// calls from starting a new webserver after shutdown.
+		s.webOnce.Do(func() {
+			s.webErr = errors.New("server is shut down")
+		})
 		if s.web != nil {
 			s.web.server.Shutdown(ctx) // ignore error
 		}
+
+		s.watchedFiles.drain()
+
+		s.modificationMu.Lock()
+		if s.cancelPrevDiagnostics != nil {
+			s.cancelPrevDiagnostics()
+			s.cancelPrevDiagnostics = nil
+		}
+		s.modificationMu.Unlock()
 
 		// drop all the active views
 		s.session.Shutdown(ctx)
@@ -829,6 +851,9 @@ func recordClientInfo(clientName string) {
 		// https://lists.gnu.org/archive/html/bug-gnu-emacs/2023-03/msg00954.html
 		{"Eglot", "gopls/client:eglot"},
 
+		// https://github.com/emacs-lsp/lsp-mode/blob/master/lsp-mode.el#L8320
+		{"emacs", "gopls/client:lsp-mode"},
+
 		// https://github.com/govim/govim/pull/1189
 		{"govim", "gopls/client:govim"},
 
@@ -857,6 +882,11 @@ func recordClientInfo(clientName string) {
 		{"Antigravity", "gopls/client:antigravity"},
 		{"Jetski", "gopls/client:antigravity"},
 		{"Windsurf", "gopls/client:windsurf"},
+
+		// https://github.com/unstablebuild/rune/blob/22d6a52611c6f7a18d5948724a06616e3b345f19/internal/ide/idelsp/server.go#L44
+		{"rune", "gopls/client:rune"},
+
+		// TODO: add 'gopls-cli' once telemetry proposal is approved.
 	} {
 		if strings.HasPrefix(clientName, cli.clientNamePrefix) {
 			counter.Inc(cli.telemetryKey)

@@ -33,7 +33,7 @@ import (
 )
 
 // Unique identifiers for client/server.
-var serverIndex int64
+var serverIndex atomic.Int64
 
 // The streamServer type is a jsonrpc2.streamServer that handles incoming
 // streams as a new LSP session, using a shared cache.
@@ -208,6 +208,10 @@ func QueryServerState(ctx context.Context, addr string) (any, error) {
 // dialRemote is used for making calls into the gopls daemon. addr should be a
 // URL, possibly on the synthetic 'auto' network (e.g. tcp://..., unix://...,
 // or auto://...).
+//
+// Unlike [ConnectToRemote], dialRemote never starts a daemon: it is used by
+// commands that inspect a daemon, which must not perturb the state they
+// report on.
 func dialRemote(ctx context.Context, addr string) (jsonrpc2.Conn, error) {
 	network, address := ParseAddr(addr)
 	if network == autoNetwork {
@@ -219,7 +223,7 @@ func dialRemote(ctx context.Context, addr string) (jsonrpc2.Conn, error) {
 	}
 	netConn, err := net.DialTimeout(network, address, 5*time.Second)
 	if err != nil {
-		return nil, fmt.Errorf("dialing remote: %w", err)
+		return nil, fmt.Errorf("no gopls daemon is listening on %s;%s: %w", network, address, err)
 	}
 	serverConn := jsonrpc2.NewConn(jsonrpc2.NewHeaderStream(netConn))
 	serverConn.Go(ctx, jsonrpc2.MethodNotFound)
@@ -267,7 +271,7 @@ func (f *forwarder) ServeStream(ctx context.Context, clientConn jsonrpc2.Conn) e
 	// processing any client messages.
 
 	// Do a handshake with the server instance to exchange debug information.
-	index := atomic.AddInt64(&serverIndex, 1)
+	index := serverIndex.Add(1)
 	f.mu.Lock()
 	f.serverConn = serverConn
 	f.serverID = strconv.FormatInt(index, 10)
@@ -333,8 +337,14 @@ func (f *forwarder) handshake(ctx context.Context) {
 	)
 }
 
-func ConnectToRemote(ctx context.Context, addr string) (net.Conn, error) {
-	dialer, err := newAutoDialer(addr, nil)
+// ConnectToRemote dials the gopls daemon at the given address, which may be
+// on the synthetic 'auto' network (see [ParseAddr]).
+//
+// If the address is an automatic address ("auto" or "auto;<id>") and argFunc
+// is non-nil, and no daemon is already listening at the resolved address, a
+// new daemon is started with the arguments returned by argFunc.
+func ConnectToRemote(ctx context.Context, addr string, argFunc func(network, address string) []string) (net.Conn, error) {
+	dialer, err := newAutoDialer(addr, argFunc)
 	if err != nil {
 		return nil, err
 	}
@@ -378,16 +388,12 @@ func (f *forwarder) handler(handler jsonrpc2.Handler) jsonrpc2.Handler {
 	}
 }
 
-// addGoEnvToInitializeRequest builds a new initialize request in which we set
-// any environment variables output by `go env` and not already present in the
-// request.
-//
-// It returns an error if r is not an initialize request, or is otherwise
-// malformed.
-func addGoEnvToInitializeRequest(ctx context.Context, r jsonrpc2.Request) (jsonrpc2.Request, error) {
-	var params protocol.ParamInitialize
-	if err := json.Unmarshal(r.Params(), &params); err != nil {
-		return nil, err
+// AddGoEnv populates the "env" property of params.InitializationOptions with
+// variables from `go env` run in the client environment, omitting GOWORK
+// unless explicitly set in the process environment.
+func AddGoEnv(ctx context.Context, params *protocol.ParamInitialize) error {
+	if params == nil {
+		return fmt.Errorf("nil initialize params")
 	}
 	var opts map[string]any
 	switch v := params.InitializationOptions.(type) {
@@ -396,19 +402,47 @@ func addGoEnvToInitializeRequest(ctx context.Context, r jsonrpc2.Request) (jsonr
 	case map[string]any:
 		opts = v
 	default:
-		return nil, fmt.Errorf("unexpected type for InitializationOptions: %T", v)
+		return fmt.Errorf("unexpected type for InitializationOptions: %T", v)
 	}
 	envOpt, ok := opts["env"]
 	if !ok {
 		envOpt = make(map[string]any)
 	}
-	env, ok := envOpt.(map[string]any)
-	if !ok {
-		return nil, fmt.Errorf(`env option is %T, expected a map`, envOpt)
+	var env map[string]any
+	switch e := envOpt.(type) {
+	case map[string]any:
+		env = e
+	case map[string]string:
+		env = make(map[string]any, len(e))
+		for k, v := range e {
+			env[k] = v
+		}
+	default:
+		return fmt.Errorf(`env option is %T, expected a map`, envOpt)
 	}
-	goenv, err := getGoEnv(ctx, env)
+	var dir string
+	if d := params.RootURI.Path(); d != "" {
+		if fi, err := os.Stat(d); err == nil && fi.IsDir() {
+			dir = d
+		}
+	}
+	if dir == "" {
+		// Editors connecting via the forwarder may populate WorkspaceFolders
+		// instead of the deprecated RootURI.
+		for _, folder := range params.WorkspaceFolders {
+			if uri, err := protocol.ParseDocumentURI(folder.URI); err == nil {
+				if d := uri.Path(); d != "" {
+					if fi, err := os.Stat(d); err == nil && fi.IsDir() {
+						dir = d
+						break
+					}
+				}
+			}
+		}
+	}
+	goenv, err := getGoEnv(ctx, dir, env)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	// We don't want to propagate GOWORK unless explicitly set since that could mess with
 	// path inference during cmd/go invocations, see golang/go#51825.
@@ -421,6 +455,23 @@ func addGoEnvToInitializeRequest(ctx context.Context, r jsonrpc2.Request) (jsonr
 	}
 	opts["env"] = env
 	params.InitializationOptions = opts
+	return nil
+}
+
+// addGoEnvToInitializeRequest builds a new initialize request in which we set
+// any environment variables output by `go env` and not already present in the
+// request.
+//
+// It returns an error if r is not an initialize request, or is otherwise
+// malformed.
+func addGoEnvToInitializeRequest(ctx context.Context, r jsonrpc2.Request) (jsonrpc2.Request, error) {
+	var params protocol.ParamInitialize
+	if err := json.Unmarshal(r.Params(), &params); err != nil {
+		return nil, err
+	}
+	if err := AddGoEnv(ctx, &params); err != nil {
+		return nil, err
+	}
 	call, ok := r.(*jsonrpc2.Call)
 	if !ok {
 		return nil, fmt.Errorf("%T is not a *jsonrpc2.Call", r)

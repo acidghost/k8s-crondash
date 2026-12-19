@@ -12,6 +12,8 @@ import (
 	"go/types"
 
 	"golang.org/x/tools/go/analysis"
+	"golang.org/x/tools/internal/collection/set"
+	"golang.org/x/tools/internal/refactor"
 	"golang.org/x/tools/internal/typesinternal"
 )
 
@@ -21,6 +23,7 @@ import (
 // If either start or end is invalid, the entire file is inspected.
 func Diagnose(f *ast.File, start, end token.Pos, pkg *types.Package, info *types.Info) []analysis.Diagnostic {
 	var diags []analysis.Diagnostic
+	qual := typesinternal.FileQualifier(f, pkg)
 	ast.Inspect(f, func(n ast.Node) bool {
 		if n == nil {
 			return true // pop
@@ -32,9 +35,9 @@ func Diagnose(f *ast.File, start, end token.Pos, pkg *types.Package, info *types
 		var fix *analysis.SuggestedFix
 		switch n := n.(type) {
 		case *ast.SwitchStmt:
-			fix = suggestedFixSwitch(n, pkg, info)
+			fix = suggestedFixSwitch(f, n, pkg, info, qual)
 		case *ast.TypeSwitchStmt:
-			fix = suggestedFixTypeSwitch(n, pkg, info)
+			fix = suggestedFixTypeSwitch(f, n, pkg, info, qual)
 		}
 		if fix != nil {
 			diags = append(diags, analysis.Diagnostic{
@@ -50,7 +53,15 @@ func Diagnose(f *ast.File, start, end token.Pos, pkg *types.Package, info *types
 	return diags
 }
 
-func suggestedFixTypeSwitch(stmt *ast.TypeSwitchStmt, pkg *types.Package, info *types.Info) *analysis.SuggestedFix {
+func hasMissingSyntheticBrace(f *ast.File, body *ast.BlockStmt) bool {
+	return !body.Lbrace.IsValid() || !body.Rbrace.IsValid() ||
+		body.Lbrace >= body.Rbrace || body.Rbrace >= f.FileEnd
+}
+
+func suggestedFixTypeSwitch(f *ast.File, stmt *ast.TypeSwitchStmt, pkg *types.Package, info *types.Info, qual types.Qualifier) *analysis.SuggestedFix {
+	if hasMissingSyntheticBrace(f, stmt.Body) {
+		return nil // missing or synthetic brace (golang/go#82678)
+	}
 	if hasDefaultCase(stmt.Body) {
 		return nil
 	}
@@ -89,7 +100,7 @@ func suggestedFixTypeSwitch(stmt *ast.TypeSwitchStmt, pkg *types.Package, info *
 		}
 
 		if key.named != nil {
-			if existingCases[key] {
+			if existingCases.Contains(key) {
 				continue
 			}
 
@@ -103,9 +114,10 @@ func suggestedFixTypeSwitch(stmt *ast.TypeSwitchStmt, pkg *types.Package, info *
 			}
 
 			if p := key.named.Obj().Pkg(); p != pkg {
-				// TODO: use the correct package name when the import is renamed
-				buf.WriteString(p.Name())
-				buf.WriteByte('.')
+				if name := qual(p); name != "" { // not a dot import
+					buf.WriteString(name)
+					buf.WriteByte('.')
+				}
 			}
 			buf.WriteString(key.named.Obj().Name())
 			buf.WriteString(":\n")
@@ -116,26 +128,32 @@ func suggestedFixTypeSwitch(stmt *ast.TypeSwitchStmt, pkg *types.Package, info *
 		return nil
 	}
 
+	rBracePos := stmt.Body.Rbrace
+	var edits []analysis.TextEdit
 	switch assign := stmt.Assign.(type) {
 	case *ast.AssignStmt:
-		addDefaultCase(&buf, namedType, assign.Lhs[0])
+		edits = addDefaultCase(f, info, &buf, namedType, assign.Lhs[0], rBracePos)
 	case *ast.ExprStmt:
 		if assert, ok := assign.X.(*ast.TypeAssertExpr); ok {
-			addDefaultCase(&buf, namedType, assert.X)
+			edits = addDefaultCase(f, info, &buf, namedType, assert.X, rBracePos)
 		}
 	}
+	edits = append(edits, analysis.TextEdit{
+		Pos:     rBracePos,
+		End:     rBracePos,
+		NewText: buf.Bytes(),
+	})
 
 	return &analysis.SuggestedFix{
-		Message: "Add cases for " + types.TypeString(namedType, typesinternal.NameRelativeTo(pkg)),
-		TextEdits: []analysis.TextEdit{{
-			Pos:     stmt.End() - token.Pos(len("}")),
-			End:     stmt.End() - token.Pos(len("}")),
-			NewText: buf.Bytes(),
-		}},
+		Message:   "Add cases for " + types.TypeString(namedType, qual),
+		TextEdits: edits,
 	}
 }
 
-func suggestedFixSwitch(stmt *ast.SwitchStmt, pkg *types.Package, info *types.Info) *analysis.SuggestedFix {
+func suggestedFixSwitch(f *ast.File, stmt *ast.SwitchStmt, pkg *types.Package, info *types.Info, qual types.Qualifier) *analysis.SuggestedFix {
+	if hasMissingSyntheticBrace(f, stmt.Body) {
+		return nil // missing or synthetic brace (golang/go#82678)
+	}
 	if hasDefaultCase(stmt.Body) {
 		return nil
 	}
@@ -154,7 +172,7 @@ func suggestedFixSwitch(stmt *ast.SwitchStmt, pkg *types.Package, info *types.In
 		if c, ok := obj.(*types.Const); ok &&
 			(obj.Pkg() == pkg || obj.Exported()) && // accessible
 			types.Identical(obj.Type(), namedType.Obj().Type()) &&
-			!existingCases[c] {
+			!existingCases.Contains(c) {
 
 			if buf.Len() > 0 {
 				buf.WriteString("\t")
@@ -162,8 +180,10 @@ func suggestedFixSwitch(stmt *ast.SwitchStmt, pkg *types.Package, info *types.In
 
 			buf.WriteString("case ")
 			if c.Pkg() != pkg {
-				buf.WriteString(c.Pkg().Name())
-				buf.WriteByte('.')
+				if name := qual(c.Pkg()); name != "" { // not a dot import
+					buf.WriteString(name)
+					buf.WriteByte('.')
+				}
 			}
 			buf.WriteString(c.Name())
 			buf.WriteString(":\n")
@@ -174,19 +194,23 @@ func suggestedFixSwitch(stmt *ast.SwitchStmt, pkg *types.Package, info *types.In
 		return nil
 	}
 
-	addDefaultCase(&buf, namedType, stmt.Tag)
+	rBracePos := stmt.Body.Rbrace
+	edits := addDefaultCase(f, info, &buf, namedType, stmt.Tag, rBracePos)
+	edits = append(edits, analysis.TextEdit{
+		Pos:     rBracePos,
+		End:     rBracePos,
+		NewText: buf.Bytes(),
+	})
 
 	return &analysis.SuggestedFix{
-		Message: "Add cases for " + types.TypeString(namedType, typesinternal.NameRelativeTo(pkg)),
-		TextEdits: []analysis.TextEdit{{
-			Pos:     stmt.End() - token.Pos(len("}")),
-			End:     stmt.End() - token.Pos(len("}")),
-			NewText: buf.Bytes(),
-		}},
+		Message:   "Add cases for " + types.TypeString(namedType, qual),
+		TextEdits: edits,
 	}
 }
 
-func addDefaultCase(buf *bytes.Buffer, named *types.Named, expr ast.Expr) {
+// addDefaultCase writes a default switch case to buf containing an
+// "unexpected" panic message. It returns edits for any added imports.
+func addDefaultCase(f *ast.File, info *types.Info, buf *bytes.Buffer, named *types.Named, expr ast.Expr, rBracePos token.Pos) (importEdits []analysis.TextEdit) {
 	var dottedBuf bytes.Buffer
 	// writeDotted emits a dotted path a.b.c.
 	var writeDotted func(e ast.Expr) bool
@@ -211,11 +235,15 @@ func addDefaultCase(buf *bytes.Buffer, named *types.Named, expr ast.Expr) {
 	if writeDotted(expr) {
 		// Switch tag expression is a dotted path.
 		// It is safe to re-evaluate it in the default case.
+		var fmtPrefix string
+		fmtPrefix, importEdits = refactor.AddImport(info, f, "fmt", "fmt", "Sprintf", rBracePos)
 		format := fmt.Sprintf("unexpected %s: %%#v", typeName)
-		fmt.Fprintf(buf, "\t\tpanic(fmt.Sprintf(%q, %s))\n\t", format, dottedBuf.String())
+		fmt.Fprintf(buf, "\t\tpanic(%sSprintf(%q, %s))\n\t", fmtPrefix, format, dottedBuf.String())
+		return importEdits
 	} else {
 		// Emit simpler message, without re-evaluating tag expression.
 		fmt.Fprintf(buf, "\t\tpanic(%q)\n\t", "unexpected "+typeName)
+		return nil
 	}
 }
 
@@ -249,8 +277,8 @@ func hasDefaultCase(body *ast.BlockStmt) bool {
 	return false
 }
 
-func caseConsts(body *ast.BlockStmt, info *types.Info) map[*types.Const]bool {
-	out := map[*types.Const]bool{}
+func caseConsts(body *ast.BlockStmt, info *types.Info) set.Set[*types.Const] {
+	out := make(set.Set[*types.Const])
 	for _, stmt := range body.List {
 		for _, e := range stmt.(*ast.CaseClause).List {
 			if info.Types[e].Value == nil {
@@ -263,7 +291,7 @@ func caseConsts(body *ast.BlockStmt, info *types.Info) map[*types.Const]bool {
 
 			if e, ok := e.(*ast.Ident); ok {
 				if c, ok := info.Uses[e].(*types.Const); ok {
-					out[c] = true
+					out.Insert(c)
 				}
 			}
 		}
@@ -277,8 +305,8 @@ type caseType struct {
 	ptr   bool
 }
 
-func caseTypes(body *ast.BlockStmt, info *types.Info) map[caseType]bool {
-	out := map[caseType]bool{}
+func caseTypes(body *ast.BlockStmt, info *types.Info) set.Set[caseType] {
+	out := make(set.Set[caseType])
 	for _, stmt := range body.List {
 		for _, e := range stmt.(*ast.CaseClause).List {
 			if tv, ok := info.Types[e]; ok && tv.IsType() {
@@ -290,7 +318,7 @@ func caseTypes(body *ast.BlockStmt, info *types.Info) map[caseType]bool {
 				}
 
 				if named, ok := t.(*types.Named); ok {
-					out[caseType{named, ptr}] = true
+					out.Insert(caseType{named, ptr})
 				}
 			}
 		}

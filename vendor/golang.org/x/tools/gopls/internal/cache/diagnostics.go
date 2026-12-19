@@ -103,8 +103,10 @@ func ToProtocolDiagnostics(diagnostics ...*Diagnostic) []protocol.Diagnostic {
 	reports := []protocol.Diagnostic{}
 	for _, diag := range diagnostics {
 		pdiag := protocol.Diagnostic{
-			// diag.Message might start with \n or \t
-			Message:            strings.TrimSpace(diag.Message),
+			Message: protocol.Or_Diagnostic_message{
+				// diag.Message might start with \n or \t
+				Value: strings.TrimSpace(diag.Message),
+			},
 			Range:              diag.Range,
 			Severity:           diag.Severity,
 			Source:             string(diag.Source),
@@ -141,6 +143,7 @@ const (
 	Govulncheck            DiagnosticSource = "govulncheck"
 	TemplateError          DiagnosticSource = "template"
 	WorkFileError          DiagnosticSource = "go.work file"
+	VetFileError           DiagnosticSource = "go.vet file"
 )
 
 // A SuggestedFix represents a suggested fix (for a diagnostic)
