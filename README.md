@@ -55,7 +55,7 @@ The `env.namespace` value controls both RBAC scope and the `NAMESPACE` env var:
 
 ## Development
 
-Requires [Go 1.26+](https://go.dev/dl/) and a running Kubernetes cluster (or kubeconfig pointing to one). Use [mise](https://mise.jdx.dev) to install dev tools (`just`, `golangci-lint`, `helm`, `kubeconform`) as pinned in `mise.toml`:
+Use [mise](https://mise.jdx.dev) to install Go and the other dev tools pinned in `mise.toml`. Running the dashboard also requires a kubeconfig for a running Kubernetes cluster:
 
 ```shell
 mise install
