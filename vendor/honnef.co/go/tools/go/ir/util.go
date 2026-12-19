@@ -19,14 +19,11 @@ import (
 	"honnef.co/go/tools/go/types/typeutil"
 
 	"golang.org/x/exp/typeparams"
-	"golang.org/x/tools/go/ast/astutil"
 )
 
 type unit struct{}
 
 //// AST utilities
-
-func unparen(e ast.Expr) ast.Expr { return astutil.Unparen(e) }
 
 // isBlankIdent returns true iff e is an Ident with name "_".
 // They have no associated types.Object, and thus no type.
@@ -341,6 +338,13 @@ func (c *canonizer) List(ts []types.Type) *typeList {
 // and may contain deeply nested aliases.
 func (c *canonizer) Type(T types.Type) types.Type {
 	T = types.Unalias(T) // remove the top level alias.
+
+	// A Signature's receiver is not part of its type identity, so a method
+	// signature must not stand in for an identical function signature, nor
+	// for a method signature with a different receiver (go.dev/issue/81602).
+	if sig, ok := T.(*types.Signature); ok && sig.Recv() != nil {
+		return T
+	}
 
 	c.mu.Lock()
 	defer c.mu.Unlock()

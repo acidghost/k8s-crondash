@@ -16,14 +16,14 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/google/jsonschema-go/jsonschema"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"golang.org/x/tools/gopls/internal/cache"
 	"golang.org/x/tools/gopls/internal/cache/metadata"
 	"golang.org/x/tools/gopls/internal/file"
 	"golang.org/x/tools/gopls/internal/protocol"
 	"golang.org/x/tools/gopls/internal/settings"
-	"golang.org/x/tools/gopls/internal/util/moremaps"
+	"golang.org/x/tools/internal/collection/set"
+	"golang.org/x/tools/internal/moremaps"
 )
 
 //go:embed instructions.md
@@ -56,18 +56,22 @@ func Serve(ctx context.Context, address string, sessions Sessions, isDaemon bool
 	if strings.HasPrefix(address, ":") {
 		return fmt.Errorf("address %s implicitly binds all network interfaces; please use an explicit host such as 0.0.0.0 (all interfaces) or localhost (safer)", address)
 	}
-	log.Printf("Gopls MCP server: starting up on http")
+
 	listener, err := net.Listen("tcp", address)
 	if err != nil {
 		return err
 	}
 	defer listener.Close()
 
-	// TODO(hxjiang): expose the MCP server address to the LSP client.
-	if isDaemon {
-		log.Printf("Gopls MCP daemon: listening on address %s...", listener.Addr())
+	{
+		kind := "server"
+		if isDaemon {
+			kind = "daemon"
+		}
+
+		log.Printf("Gopls MCP %s: listening on %s", kind, listener.Addr())
+		defer log.Printf("Gopls MCP %s: exiting", kind)
 	}
-	defer log.Printf("Gopls MCP server: exiting")
 
 	svr := http.Server{
 		Handler: HTTPHandler(sessions, isDaemon, rootsHandler),
@@ -81,7 +85,6 @@ func Serve(ctx context.Context, address string, sessions Sessions, isDaemon bool
 		<-ctx.Done()
 		svr.Close() // ignore error
 	}()
-	log.Printf("mcp http server listening")
 	return svr.Serve(listener)
 }
 
@@ -170,6 +173,27 @@ func NewServer(session *cache.Session, lspServer protocol.Server, rootsHandler f
 		lspServer: lspServer,
 	}
 	opts := &mcp.ServerOptions{}
+	if rootsHandler != nil {
+		// TODO(hxjiang): deprecate roots following upstream SEP 2577.
+		// https://modelcontextprotocol.io/seps/2577-deprecate-roots-sampling-and-logging
+		queryRoots := func(ctx context.Context, session *mcp.ServerSession) {
+			if session == nil {
+				return
+			}
+			iparams := session.InitializeParams()
+			if iparams == nil || iparams.Capabilities == nil || iparams.Capabilities.RootsV2 == nil {
+				return
+			}
+			roots, err := session.ListRoots(ctx, &mcp.ListRootsParams{})
+			rootsHandler(roots, err)
+		}
+		opts.InitializedHandler = func(ctx context.Context, req *mcp.InitializedRequest) {
+			queryRoots(ctx, req.Session)
+		}
+		opts.RootsListChangedHandler = func(ctx context.Context, req *mcp.RootsListChangedRequest) {
+			queryRoots(ctx, req.Session)
+		}
+	}
 	mcpServer := mcp.NewServer(&mcp.Implementation{Name: "gopls", Version: "v1.0.0"}, opts)
 
 	defaultTools := []string{
@@ -220,49 +244,6 @@ func NewServer(session *cache.Session, lspServer protocol.Server, rootsHandler f
 		addToolByName(mcpServer, h, tool)
 	}
 
-	// Subscribe to the roots change.
-	if rootsHandler != nil {
-		mcpServer.AddReceivingMiddleware(func(next mcp.MethodHandler) mcp.MethodHandler {
-			return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
-				result, err := next(ctx, method, req)
-
-				// Read roots list after initialized once and every time roots
-				// list changes and pass them to handler.
-				//
-				// See MCP spec:
-				//
-				//  The server SHOULD NOT send requests other than pings
-				//  and logging before receiving the initialized notification.
-				//
-				// https://modelcontextprotocol.info/specification/2024-11-05/basic/lifecycle/#initialization
-				if method == "notifications/initialized" || method == "notifications/roots/list_changed" {
-					go func() {
-						var session *mcp.ServerSession
-						for s := range mcpServer.Sessions() {
-							if s.ID() == req.GetSession().ID() {
-								session = s
-								break
-							}
-						}
-
-						if session == nil { // session terminated.
-							return
-						}
-
-						if session.InitializeParams().Capabilities.RootsV2 == nil {
-							return // client does not support roots
-						}
-
-						roots, err := session.ListRoots(context.Background(), &mcp.ListRootsParams{})
-						rootsHandler(roots, err)
-					}()
-				}
-
-				return result, err
-			}
-		})
-	}
-
 	return mcpServer
 }
 
@@ -272,6 +253,7 @@ func addToolByName(mcpServer *mcp.Server, h handler, name string) {
 		mcp.AddTool(mcpServer, &mcp.Tool{
 			Name:        "go_context",
 			Description: "Provide context for a region within a Go file",
+			Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true},
 		}, h.contextHandler)
 	case "go_diagnostics":
 		mcp.AddTool(mcpServer, &mcp.Tool{
@@ -282,31 +264,37 @@ Checks for parse and build errors across the entire Go workspace. If provided,
 "files" holds absolute paths for active files, on which additional linting is
 performed.
 `,
+			Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true},
 		}, h.workspaceDiagnosticsHandler)
 	case "go_file_context":
 		mcp.AddTool(mcpServer, &mcp.Tool{
 			Name:        "go_file_context",
 			Description: "Summarizes a file's cross-file dependencies",
+			Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true},
 		}, h.fileContextHandler)
 	case "go_file_diagnostics":
 		mcp.AddTool(mcpServer, &mcp.Tool{
 			Name:        "go_file_diagnostics",
 			Description: "Provides diagnostics for a Go file",
+			Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true},
 		}, h.fileDiagnosticsHandler)
 	case "go_file_metadata":
 		mcp.AddTool(mcpServer, &mcp.Tool{
 			Name:        "go_file_metadata",
 			Description: "Provides metadata about the Go package containing the file",
+			Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true},
 		}, h.fileMetadataHandler)
 	case "go_package_api":
 		mcp.AddTool(mcpServer, &mcp.Tool{
 			Name:        "go_package_api",
 			Description: "Provides a summary of a Go package API",
+			Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true},
 		}, h.outlineHandler)
 	case "go_references":
 		mcp.AddTool(mcpServer, &mcp.Tool{
 			Name:        "go_references",
 			Description: "Provide the locations of references to a given object",
+			Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true},
 		}, h.referencesHandler)
 	case "go_rename_symbol":
 		mcp.AddTool(mcpServer, &mcp.Tool{
@@ -316,6 +304,7 @@ performed.
 For example, given arguments {"file": "/path/to/foo.go", "symbol": "Foo", "new_name": "Bar"},
 go_rename_symbol returns the edits necessary to rename the symbol "Foo" (located in the file foo.go) to
 "Bar" across the Go workspace.`,
+			Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true},
 		}, h.renameSymbolHandler)
 	case "go_search":
 		mcp.AddTool(mcpServer, &mcp.Tool{
@@ -328,6 +317,7 @@ Go symbols 'Foo', 'fooBar', 'futils.Oboe', 'github.com/foo/bar.Baz'.
 
 Results are limited to 100 symbols.
 `,
+			Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true},
 		}, h.searchHandler)
 	case "go_symbol_references":
 		mcp.AddTool(mcpServer, &mcp.Tool{
@@ -347,15 +337,13 @@ Finally, symbol references supporting querying fields and methods: symbol
 "T.M" selects the "M" field or method of the "T" type (or value), and "lib.T.M"
 does the same for a symbol in the imported package "lib".
 `,
+			Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true},
 		}, h.symbolReferencesHandler)
 	case "go_workspace":
 		mcp.AddTool(mcpServer, &mcp.Tool{
 			Name:        "go_workspace",
 			Description: "Summarize the Go programming language workspace",
-			InputSchema: &jsonschema.Schema{
-				Type:       "object",
-				Properties: map[string]*jsonschema.Schema{},
-			},
+			Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true},
 		}, h.workspaceHandler)
 	case "go_vulncheck":
 		mcp.AddTool(mcpServer, &mcp.Tool{
@@ -365,6 +353,7 @@ does the same for a symbol in the imported package "lib".
 	The check is performed on a given package pattern within a specified directory.
 	If no directory is provided, it defaults to the workspace root.
 	If no pattern is provided, it defaults to "./...".`,
+			Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true},
 		}, h.vulncheckHandler)
 	}
 }
@@ -384,8 +373,8 @@ func (h *handler) snapshot() (*cache.Snapshot, func(), error) {
 //
 // This helps avoid stale packages, but is not a substitute for real file
 // watching, as it misses things like files being added to a package.
-func (h *handler) fileOf(ctx context.Context, file string) (file.Handle, *cache.Snapshot, func(), error) {
-	uri := protocol.URIFromPath(file)
+func (h *handler) fileOf(ctx context.Context, filePath string) (file.Handle, *cache.Snapshot, func(), error) {
+	uri := protocol.URIFromPath(filePath)
 	fh, snapshot, release, err := h.session.FileOf(ctx, uri)
 	if err != nil {
 		return nil, nil, nil, err
@@ -406,9 +395,8 @@ func (h *handler) fileOf(ctx context.Context, file string) (file.Handle, *cache.
 	release() // snapshot is not latest
 
 	// We detect changed files: process them before getting the snapshot.
-	if err := h.lspServer.DidChangeWatchedFiles(ctx, &protocol.DidChangeWatchedFilesParams{
-		Changes: fileEvents,
-	}); err != nil {
+	mods := file.EventsToModifications(fileEvents)
+	if _, err := h.session.DidModifyFiles(ctx, mods); err != nil {
 		return nil, nil, nil, err
 	}
 	return h.session.FileOf(ctx, uri)
@@ -425,13 +413,12 @@ func (h *handler) fileOf(ctx context.Context, file string) (file.Handle, *cache.
 func checkForFileChanges(ctx context.Context, snapshot *cache.Snapshot, id metadata.PackageID) ([]protocol.FileEvent, error) {
 	var events []protocol.FileEvent
 
-	seen := make(map[metadata.PackageID]struct{})
+	seen := make(set.Set[metadata.PackageID])
 	var checkPkg func(id metadata.PackageID) error
 	checkPkg = func(id metadata.PackageID) error {
-		if _, ok := seen[id]; ok {
+		if !seen.Insert(id) {
 			return nil
 		}
-		seen[id] = struct{}{}
 
 		mp := snapshot.Metadata(id)
 		for _, uri := range mp.CompiledGoFiles {

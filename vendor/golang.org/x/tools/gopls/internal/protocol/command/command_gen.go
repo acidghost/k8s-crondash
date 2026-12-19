@@ -35,6 +35,7 @@ const (
 	ClientOpenURL           Command = "gopls.client_open_url"
 	DiagnoseFiles           Command = "gopls.diagnose_files"
 	Doc                     Command = "gopls.doc"
+	DragonSlayer            Command = "gopls.dragon_slayer"
 	EditGoDirective         Command = "gopls.edit_go_directive"
 	ExtractToNewFile        Command = "gopls.extract_to_new_file"
 	FetchVulncheckResult    Command = "gopls.fetch_vulncheck_result"
@@ -43,6 +44,7 @@ const (
 	Generate                Command = "gopls.generate"
 	GoGetPackage            Command = "gopls.go_get_package"
 	ImplementInterface      Command = "gopls.implement_interface"
+	Inspect                 Command = "gopls.inspect"
 	ListImports             Command = "gopls.list_imports"
 	ListKnownPackages       Command = "gopls.list_known_packages"
 	LSP                     Command = "gopls.lsp"
@@ -50,12 +52,13 @@ const (
 	MemStats                Command = "gopls.mem_stats"
 	ModifyTags              Command = "gopls.modify_tags"
 	Modules                 Command = "gopls.modules"
-	MoveType                Command = "gopls.move_type"
+	MoveDeclaration         Command = "gopls.move_declaration"
 	PackageSymbols          Command = "gopls.package_symbols"
 	Packages                Command = "gopls.packages"
 	RegenerateCgo           Command = "gopls.regenerate_cgo"
 	RemoveDependency        Command = "gopls.remove_dependency"
 	ResetGoModDiagnostics   Command = "gopls.reset_go_mod_diagnostics"
+	ResolveTarget           Command = "gopls.resolve_target"
 	RunGoWorkCommand        Command = "gopls.run_go_work_command"
 	RunGovulncheck          Command = "gopls.run_govulncheck"
 	RunTests                Command = "gopls.run_tests"
@@ -85,6 +88,7 @@ var Commands = []Command{
 	ClientOpenURL,
 	DiagnoseFiles,
 	Doc,
+	DragonSlayer,
 	EditGoDirective,
 	ExtractToNewFile,
 	FetchVulncheckResult,
@@ -93,6 +97,7 @@ var Commands = []Command{
 	Generate,
 	GoGetPackage,
 	ImplementInterface,
+	Inspect,
 	ListImports,
 	ListKnownPackages,
 	LSP,
@@ -100,12 +105,13 @@ var Commands = []Command{
 	MemStats,
 	ModifyTags,
 	Modules,
-	MoveType,
+	MoveDeclaration,
 	PackageSymbols,
 	Packages,
 	RegenerateCgo,
 	RemoveDependency,
 	ResetGoModDiagnostics,
+	ResolveTarget,
 	RunGoWorkCommand,
 	RunGovulncheck,
 	RunTests,
@@ -122,6 +128,22 @@ var Commands = []Command{
 	Vulncheck,
 	WorkspaceStats,
 }
+
+// interactiveCommands is the set of commands that may ask the user for
+// additional input before they can proceed.
+var interactiveCommands = map[Command]bool{
+	DragonSlayer:       true,
+	ImplementInterface: true,
+	ModifyTags:         true,
+	MoveDeclaration:    true,
+}
+
+// Interactive reports whether the command may ask the user for additional
+// input, through [protocol.InteractiveParams], before it can proceed.
+//
+// Such a command is resolved interactively, through "command/resolve", before
+// the client executes it; see [protocol.InteractiveParams].
+func (c Command) Interactive() bool { return interactiveCommands[c] }
 
 func Dispatch(ctx context.Context, params *protocol.ExecuteCommandParams, s Interface) (any, error) {
 	switch Command(params.Command) {
@@ -193,6 +215,12 @@ func Dispatch(ctx context.Context, params *protocol.ExecuteCommandParams, s Inte
 			return nil, err
 		}
 		return s.Doc(ctx, a0)
+	case DragonSlayer:
+		var a0 DragonSlayerArgs
+		if err := UnmarshalArgs(params.Arguments, &a0); err != nil {
+			return nil, err
+		}
+		return s.DragonSlayer(ctx, a0, &params.InteractiveParams)
 	case EditGoDirective:
 		var a0 EditGoDirectiveArgs
 		if err := UnmarshalArgs(params.Arguments, &a0); err != nil {
@@ -241,7 +269,13 @@ func Dispatch(ctx context.Context, params *protocol.ExecuteCommandParams, s Inte
 		if err := UnmarshalArgs(params.Arguments, &a0); err != nil {
 			return nil, err
 		}
-		return nil, s.ImplementInterface(ctx, a0, &params.InteractiveParams)
+		return s.ImplementInterface(ctx, a0, &params.InteractiveParams)
+	case Inspect:
+		var a0 InspectArgs
+		if err := UnmarshalArgs(params.Arguments, &a0); err != nil {
+			return nil, err
+		}
+		return s.Inspect(ctx, a0)
 	case ListImports:
 		var a0 URIArg
 		if err := UnmarshalArgs(params.Arguments, &a0); err != nil {
@@ -269,19 +303,19 @@ func Dispatch(ctx context.Context, params *protocol.ExecuteCommandParams, s Inte
 		if err := UnmarshalArgs(params.Arguments, &a0); err != nil {
 			return nil, err
 		}
-		return nil, s.ModifyTags(ctx, a0, &params.InteractiveParams)
+		return s.ModifyTags(ctx, a0, &params.InteractiveParams)
 	case Modules:
 		var a0 ModulesArgs
 		if err := UnmarshalArgs(params.Arguments, &a0); err != nil {
 			return nil, err
 		}
 		return s.Modules(ctx, a0)
-	case MoveType:
-		var a0 MoveTypeArgs
+	case MoveDeclaration:
+		var a0 MoveDeclarationArgs
 		if err := UnmarshalArgs(params.Arguments, &a0); err != nil {
 			return nil, err
 		}
-		return nil, s.MoveType(ctx, a0)
+		return s.MoveDeclaration(ctx, a0, &params.InteractiveParams)
 	case PackageSymbols:
 		var a0 PackageSymbolsArgs
 		if err := UnmarshalArgs(params.Arguments, &a0); err != nil {
@@ -312,6 +346,12 @@ func Dispatch(ctx context.Context, params *protocol.ExecuteCommandParams, s Inte
 			return nil, err
 		}
 		return nil, s.ResetGoModDiagnostics(ctx, a0)
+	case ResolveTarget:
+		var a0 ResolveTargetParams
+		if err := UnmarshalArgs(params.Arguments, &a0); err != nil {
+			return nil, err
+		}
+		return s.ResolveTarget(ctx, a0)
 	case RunGoWorkCommand:
 		var a0 RunGoWorkArgs
 		if err := UnmarshalArgs(params.Arguments, &a0); err != nil {
@@ -483,6 +523,14 @@ func NewDocCommand(title string, a0 DocArgs) *protocol.Command {
 	}
 }
 
+func NewDragonSlayerCommand(title string, a0 DragonSlayerArgs) *protocol.Command {
+	return &protocol.Command{
+		Title:     title,
+		Command:   DragonSlayer.String(),
+		Arguments: MustMarshalArgs(a0),
+	}
+}
+
 func NewEditGoDirectiveCommand(title string, a0 EditGoDirectiveArgs) *protocol.Command {
 	return &protocol.Command{
 		Title:     title,
@@ -547,6 +595,14 @@ func NewImplementInterfaceCommand(title string, a0 ImplementInterfaceArgs) *prot
 	}
 }
 
+func NewInspectCommand(title string, a0 InspectArgs) *protocol.Command {
+	return &protocol.Command{
+		Title:     title,
+		Command:   Inspect.String(),
+		Arguments: MustMarshalArgs(a0),
+	}
+}
+
 func NewListImportsCommand(title string, a0 URIArg) *protocol.Command {
 	return &protocol.Command{
 		Title:     title,
@@ -603,10 +659,10 @@ func NewModulesCommand(title string, a0 ModulesArgs) *protocol.Command {
 	}
 }
 
-func NewMoveTypeCommand(title string, a0 MoveTypeArgs) *protocol.Command {
+func NewMoveDeclarationCommand(title string, a0 MoveDeclarationArgs) *protocol.Command {
 	return &protocol.Command{
 		Title:     title,
-		Command:   MoveType.String(),
+		Command:   MoveDeclaration.String(),
 		Arguments: MustMarshalArgs(a0),
 	}
 }
@@ -647,6 +703,14 @@ func NewResetGoModDiagnosticsCommand(title string, a0 ResetGoModDiagnosticsArgs)
 	return &protocol.Command{
 		Title:     title,
 		Command:   ResetGoModDiagnostics.String(),
+		Arguments: MustMarshalArgs(a0),
+	}
+}
+
+func NewResolveTargetCommand(title string, a0 ResolveTargetParams) *protocol.Command {
+	return &protocol.Command{
+		Title:     title,
+		Command:   ResolveTarget.String(),
 		Arguments: MustMarshalArgs(a0),
 	}
 }

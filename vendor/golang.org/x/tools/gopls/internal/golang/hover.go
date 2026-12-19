@@ -40,10 +40,11 @@ import (
 	"golang.org/x/tools/gopls/internal/protocol"
 	"golang.org/x/tools/gopls/internal/settings"
 	"golang.org/x/tools/gopls/internal/util/bug"
-	"golang.org/x/tools/gopls/internal/util/cursorutil"
 	"golang.org/x/tools/gopls/internal/util/safetoken"
 	"golang.org/x/tools/gopls/internal/util/tokeninternal"
 	"golang.org/x/tools/internal/astutil"
+	"golang.org/x/tools/internal/collection/set"
+	"golang.org/x/tools/internal/cursorutil"
 	"golang.org/x/tools/internal/event"
 	"golang.org/x/tools/internal/stdlib"
 	"golang.org/x/tools/internal/typeparams"
@@ -123,7 +124,7 @@ func Hover(ctx context.Context, snapshot *cache.Snapshot, fh file.Handle, rng pr
 	ctx, done := event.Start(ctx, "golang.Hover")
 	defer done()
 
-	rng, h, err := hover(ctx, snapshot, fh, rng)
+	rng, h, err := hover(ctx, snapshot, fh, rng, true)
 	if err != nil {
 		return nil, err
 	}
@@ -175,7 +176,7 @@ func findRhsTypeDecl(ctx context.Context, snapshot *cache.Snapshot, pkg *cache.P
 // hover information.
 //
 // TODO(adonovan): strength-reduce file.Handle to protocol.DocumentURI.
-func hover(ctx context.Context, snapshot *cache.Snapshot, fh file.Handle, rng protocol.Range) (protocol.Range, *hoverResult, error) {
+func hover(ctx context.Context, snapshot *cache.Snapshot, fh file.Handle, rng protocol.Range, sizeInfo bool) (protocol.Range, *hoverResult, error) {
 	// Check for hover inside the builtin file before attempting type checking
 	// below. NarrowestPackageForFile may or may not succeed, depending on
 	// whether this is a GOROOT view, but even if it does succeed the resulting
@@ -228,7 +229,7 @@ func hover(ctx context.Context, snapshot *cache.Snapshot, fh file.Handle, rng pr
 	// object.
 	// As with import paths, we allow hovering just after the package name.
 	if pgf.File.Name != nil && astutil.NodeContains(pgf.File.Name, posRange) {
-		return hoverPackageName(pkg, pgf)
+		return hoverPackageName(ctx, snapshot, pkg, pgf)
 	}
 
 	// Handle hovering over embed directive argument.
@@ -321,11 +322,15 @@ func hover(ctx context.Context, snapshot *cache.Snapshot, fh file.Handle, rng pr
 	// (import paths were handled above)
 	case *ast.ReturnStmt:
 		return hoverReturnStatement(pgf, cur)
+	case *ast.CaseClause:
+		if _, ok := cur.Parent().Parent().Node().(*ast.TypeSwitchStmt); ok {
+			return hoverTypeCase(pkg, pgf, cur)
+		}
 	case *ast.Ident:
 		// fall through to rest of function
 	case ast.Expr:
 		tv, ok := pkg.TypesInfo().Types[node]
-		if !ok {
+		if !ok || tv.Type == types.Typ[types.Invalid] {
 			return protocol.Range{}, nil, nil
 		}
 		if tv.Value != nil {
@@ -378,7 +383,7 @@ func hover(ctx context.Context, snapshot *cache.Snapshot, fh file.Handle, rng pr
 	// There's not much useful information to provide.
 	if _, selectedType := typeSwitchVars(pkg.TypesInfo(), cur); selectedType != nil {
 		v := types.NewVar(obj.Pos(), obj.Pkg(), obj.Name(), selectedType)
-		typesinternal.SetVarKind(v, typesinternal.LocalVar)
+		v.SetKind(types.LocalVar)
 		signature := types.ObjectString(v, qual)
 		return *hoverRange, &hoverResult{
 			Signature:  signature,
@@ -404,50 +409,9 @@ func hover(ctx context.Context, snapshot *cache.Snapshot, fh file.Handle, rng pr
 	}
 
 	decl, spec, field, assign := findDeclInfo(declPGF, declPos) // may be nil^4
-
-	var docText string
-	if docComment := chooseDocComment(declPGF, decl, spec, field, assign); docComment != nil {
-		docBuf := new(strings.Builder)
-		docBuf.WriteString(docComment.Text())
-
-		// docLinks maps the literal text of a doc link to its definition URI.
-		// Since the link parser yields progressively for each part of a symbol
-		// path (e.g., "fmt", then "fmt.Scanner"), we intentionally overwrite the
-		// map entry to ensure the final value is the URI for the complete symbol.
-		docLinks := make(map[string]string)
-		for docLink := range commentDocLinks(docComment) {
-			obj := lookupDocLinkSymbol(declPkg, declPGF, docLink.nameText)
-			if obj == nil {
-				continue
-			}
-
-			// The URI is set to the location of the right-most element in a doc link
-			// (e.g., 'Scan' in [fmt.Scanner.Scan]). The sequential yielding of path
-			// segments intentionally overwrites the location for previous segments,
-			// ensuring only the most specific definition's location is retained.
-			loc, err := ObjectLocation(ctx, declPkg.FileSet(), snapshot, obj)
-			if err != nil {
-				return protocol.Range{}, nil, err
-			}
-
-			// The #line,col URL fragment is a non-standard format for file
-			// URIs that is supported by VS Code for navigating from hover
-			// text. The line and column are 1-based, and the column is a
-			// UTF-16 code unit offset, matching the LSP's definition of
-			// character position.
-			docLinks[docLink.bracketText] = fmt.Sprintf("%s#%d,%d", loc.URI, loc.Range.Start.Line+1, loc.Range.Start.Character+1)
-		}
-
-		// Attaching doc links to the bottom of the comment. The non-deterministic
-		// order is acceptable as these will be removed later by the [formatHover].
-		if len(docLinks) > 0 {
-			docBuf.WriteString("\n")
-			for doc, link := range docLinks {
-				fmt.Fprintf(docBuf, "%s: %s\n", doc, link)
-			}
-		}
-
-		docText = docBuf.String()
+	docText, err := formatDocComment(ctx, snapshot, declPkg, declPGF, chooseDocComment(declPGF, decl, spec, field, assign))
+	if err != nil {
+		return protocol.Range{}, nil, err
 	}
 
 	// By default, types.ObjectString provides a reasonable signature.
@@ -466,23 +430,14 @@ func hover(ctx context.Context, snapshot *cache.Snapshot, fh file.Handle, rng pr
 	if isFieldOrMethod {
 		if selExpr, ok := cur.Parent().Node().(*ast.SelectorExpr); ok {
 			if sel, ok := pkg.TypesInfo().Selections[selExpr]; ok && len(sel.Index()) > 1 {
-				var s strings.Builder
-				s.WriteString(" // through ")
-				t := sel.Recv()
-				for i, index := range sel.Index()[:len(sel.Index())-1] {
-					structType, ok := typesinternal.Unpointer(t).Underlying().(*types.Struct)
-					if !ok {
-						break
-					}
-					if i > 0 {
-						s.WriteString(", ")
-					}
-					field := structType.Field(index)
-					t = field.Type()
-					s.WriteString(types.TypeString(t, qual))
+				var through []string
+				for field := range typesinternal.ImplicitFieldSelections(sel) {
+					through = append(through, types.TypeString(field.Type(), qual))
 				}
-				// Update signature to include embedded struct info.
-				signature += s.String()
+				if len(through) > 0 {
+					// Update signature to include embedded struct info.
+					signature += " // through " + strings.Join(through, ", ")
+				}
 			}
 		}
 	}
@@ -535,7 +490,7 @@ func hover(ctx context.Context, snapshot *cache.Snapshot, fh file.Handle, rng pr
 	//
 	var sizeOffset string
 
-	if ident.Pos() == obj.Pos() {
+	if sizeInfo && ident.Pos() == obj.Pos() {
 		// This is the declaring identifier.
 
 		// format returns the decimal and hex representation of x.
@@ -626,15 +581,15 @@ func hover(ctx context.Context, snapshot *cache.Snapshot, fh file.Handle, rng pr
 		// For an interface type, explicit methods will have
 		// already been displayed when the node was formatted
 		// above. Don't list these again.
-		var skip map[string]bool
+		var skip set.Set[string]
 		if iface, ok := spec1.Type.(*ast.InterfaceType); ok {
 			if iface.Methods.List != nil {
 				for _, m := range iface.Methods.List {
 					if len(m.Names) == 1 {
 						if skip == nil {
-							skip = make(map[string]bool)
+							skip = make(set.Set[string])
 						}
-						skip[m.Names[0].Name] = true
+						skip.Insert(m.Names[0].Name)
 					}
 				}
 			}
@@ -649,7 +604,7 @@ func hover(ctx context.Context, snapshot *cache.Snapshot, fh file.Handle, rng pr
 			if !accessibleTo(m.Obj(), pkg.Types()) {
 				continue // inaccessible
 			}
-			if skip[m.Obj().Name()] {
+			if skip.Contains(m.Obj().Name()) {
 				continue // redundant with format.Node above
 			}
 			if b.Len() > 0 {
@@ -811,6 +766,64 @@ func hover(ctx context.Context, snapshot *cache.Snapshot, fh file.Handle, rng pr
 	}, nil
 }
 
+// formatDocComment extracts the comment text and resolves&embeds any doc links
+// within the scope of the given file and package.
+func formatDocComment(ctx context.Context, snapshot *cache.Snapshot, pkg *cache.Package, pgf *parsego.File, comment *ast.CommentGroup) (string, error) {
+	if comment == nil {
+		return "", nil
+	}
+	docBuf := new(strings.Builder)
+	docBuf.WriteString(comment.Text())
+
+	// docLinks maps the literal text of a doc link to its definition URI.
+	// Since the link parser yields progressively for each part of a symbol
+	// path (e.g., "fmt", then "fmt.Scanner"), we intentionally overwrite the
+	// map entry to ensure the final value is the URI for the complete symbol.
+	docLinks := make(map[string]string)
+	for docLink := range commentDocLinks(comment) {
+		obj := lookupDocLinkSymbol(pkg, pgf, docLink.nameText)
+		if obj == nil {
+			continue
+		}
+
+		// The URI is set to the location of the right-most element in a doc link
+		// (e.g., 'Scan' in [fmt.Scanner.Scan]). The sequential yielding of path
+		// segments intentionally overwrites the location for previous segments,
+		// ensuring only the most specific definition's location is retained.
+		loc, err := ObjectLocation(ctx, pkg.FileSet(), snapshot, obj)
+		if err != nil {
+			return "", err
+		}
+
+		// The #line,col URL fragment is a non-standard format for file
+		// URIs that is supported by VS Code for navigating from hover
+		// text. The line and column are 1-based, and the column is a
+		// UTF-16 code unit offset, matching the LSP's definition of
+		// character position.
+		docLinks[docLink.bracketText] = fmt.Sprintf("%s#%d,%d", loc.URI, loc.Range.Start.Line+1, loc.Range.Start.Character+1)
+	}
+
+	// Attaching doc links to the bottom of the comment. The non-deterministic
+	// order is acceptable as these will be removed later by the [formatHover].
+	//
+	// TODO(adonovan): converting doc links to "[Text]: URL" link
+	// definitions is lossy: go/doc/comment applies the doc-link boundary
+	// rule (punctuation or space on each side) only to doc links, not to
+	// links with definitions, so a real doc link [T] causes every "[T]"
+	// in the comment to become a link, including the one in "G[T]".
+	// Either go/doc/comment should apply the rule to all links
+	// (see https://go.dev/issue/82013), or we should stop emitting
+	// link definitions and instead resolve doc links via
+	// [comment.Printer.DocLinkURL].
+	if len(docLinks) > 0 {
+		docBuf.WriteString("\n")
+		for doc, link := range docLinks {
+			fmt.Fprintf(docBuf, "%s: %s\n", doc, link)
+		}
+	}
+	return docBuf.String(), nil
+}
+
 // typeDeclContent returns a well formatted type definition.
 func typeDeclContent(declPGF *parsego.File, declPos token.Pos, name string) (string, *ast.TypeSpec, error) {
 	_, spec, _, _ := findDeclInfo(declPGF, declPos) // may be nil^4
@@ -918,7 +931,7 @@ func hoverPackageRef(ctx context.Context, snapshot *cache.Snapshot, pkg *cache.P
 	}
 
 	// Find the first file with a package doc comment.
-	var comment *ast.CommentGroup
+	var docText string
 	for _, f := range impMetadata.CompiledGoFiles {
 		fh, err := snapshot.ReadFile(ctx, f)
 		if err != nil {
@@ -935,12 +948,21 @@ func hoverPackageRef(ctx context.Context, snapshot *cache.Snapshot, pkg *cache.P
 			continue
 		}
 		if pgf.File.Doc != nil {
-			comment = pgf.File.Doc
+			// Format the first doc comment found. If there is an error, we
+			// don't want to continue to other files (since there is a doc
+			// here), just return the error.
+			declPkg, declPGF, err := NarrowestPackageForFile(ctx, snapshot, f)
+			if err != nil {
+				return nil, err
+			}
+			docText, err = formatDocComment(ctx, snapshot, declPkg, declPGF, pgf.File.Doc)
+			if err != nil {
+				return nil, err
+			}
 			break
 		}
 	}
 
-	docText := comment.Text()
 	return &hoverResult{
 		Signature:         "package " + string(impMetadata.Name),
 		Synopsis:          doc.Synopsis(docText),
@@ -950,11 +972,15 @@ func hoverPackageRef(ctx context.Context, snapshot *cache.Snapshot, pkg *cache.P
 
 // hoverPackageName computes hover information for the package name of the file
 // pgf in pkg.
-func hoverPackageName(pkg *cache.Package, pgf *parsego.File) (protocol.Range, *hoverResult, error) {
-	var comment *ast.CommentGroup
+func hoverPackageName(ctx context.Context, snapshot *cache.Snapshot, pkg *cache.Package, pgf *parsego.File) (protocol.Range, *hoverResult, error) {
+	var docText string
 	for _, pgf := range pkg.CompiledGoFiles() {
 		if pgf.File.Doc != nil {
-			comment = pgf.File.Doc
+			var err error
+			docText, err = formatDocComment(ctx, snapshot, pkg, pgf, pgf.File.Doc)
+			if err != nil {
+				return protocol.Range{}, nil, err
+			}
 			break
 		}
 	}
@@ -962,7 +988,6 @@ func hoverPackageName(pkg *cache.Package, pgf *parsego.File) (protocol.Range, *h
 	if err != nil {
 		return protocol.Range{}, nil, err
 	}
-	docText := comment.Text()
 
 	// List some package attributes at the bottom of the documentation, if
 	// applicable.
@@ -1014,9 +1039,9 @@ func hoverPackageName(pkg *cache.Package, pgf *parsego.File) (protocol.Range, *h
 // the value of the rune under the cursor.
 func hoverConstantExpr(pgf *parsego.File, expr ast.Expr, tv types.TypeAndValue, posRange astutil.Range) (protocol.Range, *hoverResult, error) {
 	var (
-		value      string    // if non-empty, a constant value to format in hover
-		r          rune      // if non-zero, format a description of this rune in hover
-		start, end token.Pos // hover span
+		value      string         // if non-empty, a constant value to format in hover
+		r          rune      = -1 // if >= 0, format a description of this rune in hover
+		start, end token.Pos      // hover span
 	)
 	if lit, ok := expr.(*ast.BasicLit); ok {
 		switch tv.Value.Kind() {
@@ -1032,16 +1057,14 @@ func hoverConstantExpr(pgf *parsego.File, expr ast.Expr, tv types.TypeAndValue, 
 		case constant.Int:
 			switch lit.Kind {
 			case token.CHAR:
-				s, err := strconv.Unquote(lit.Value)
-				if err != nil {
-					// If the conversion fails, it's because of an invalid syntax, therefore
-					// there is no rune to be found.
+				// Use strconv.UnquoteChar because strconv.Unquote does not decode
+				// non-ASCII byte escapes as UTF-8 (https://go.dev/issue/82205).
+				rr, _, tail, err := strconv.UnquoteChar(lit.Value[1:], '\'')
+				if err != nil || tail != "'" {
 					return protocol.Range{}, nil, nil
 				}
-				r, _ = utf8.DecodeRuneInString(s)
-				if r == utf8.RuneError {
-					return protocol.Range{}, nil, fmt.Errorf("rune error")
-				}
+
+				r = rr
 				start, end = lit.Pos(), lit.End()
 			case token.INT:
 				// Short literals (e.g. 99 decimal, 07 octal) are uninteresting.
@@ -1071,32 +1094,16 @@ func hoverConstantExpr(pgf *parsego.File, expr ast.Expr, tv types.TypeAndValue, 
 				}
 			}
 		case constant.String:
-			index, err := astutil.OffsetInStringLiteral(lit, posRange.Pos())
-			if err != nil {
-				return protocol.Range{}, nil, err
-			}
-			// pos is the point in the literal where the current rune starts.
-			pos, err := astutil.PosInStringLiteral(lit, index)
-			if err != nil {
-				return protocol.Range{}, nil, err
-			}
-
-			rest, err := pgf.PosText(pos, lit.End())
-			if err != nil {
-				return protocol.Range{}, nil, err
-			}
-
 			// Is the selected character denoted by an escape sequence?
-			if bytes.HasPrefix(rest, []byte(`\`)) {
-				rr, _, tail, err := strconv.UnquoteChar(string(rest), lit.Value[0])
-				if err != nil {
-					return protocol.Range{}, nil, err
+			if s, e, rr, multibyte, ok := escapeAt(lit, posRange.Pos()); ok {
+				start, end = s, e
+
+				if multibyte || rr < utf8.RuneSelf {
+					r = rr
+				} else {
+					// A hex or octal escape >= 0x80 denotes a single byte, not a rune.
+					value = fmt.Sprintf("byte 0x%02X (%d)", rr, rr)
 				}
-
-				rawSize := len(rest) - len(tail)
-
-				start, end = pos, pos+token.Pos(rawSize)
-				r = rr
 			}
 		default:
 			panic("unexpected constant.Kind")
@@ -1115,7 +1122,7 @@ func hoverConstantExpr(pgf *parsego.File, expr ast.Expr, tv types.TypeAndValue, 
 		start, end = expr.Pos(), expr.End()
 	}
 
-	if value == "" && r == 0 { // nothing to format
+	if value == "" && r < 0 { // nothing to format
 		return protocol.Range{}, nil, nil
 	}
 
@@ -1128,7 +1135,7 @@ func hoverConstantExpr(pgf *parsego.File, expr ast.Expr, tv types.TypeAndValue, 
 	if value != "" {
 		b.WriteString(value)
 	}
-	if r != 0 {
+	if r >= 0 {
 		runeName := runenames.Name(r)
 		if len(runeName) > 0 && runeName[0] == '<' {
 			// Check if the rune looks like an HTML tag. If so, trim the surrounding <>
@@ -1148,6 +1155,35 @@ func hoverConstantExpr(pgf *parsego.File, expr ast.Expr, tv types.TypeAndValue, 
 		Synopsis:          hover,
 		FullDocumentation: hover,
 	}, nil
+}
+
+// escapeAt returns the source extent and value of the escape sequence
+// containing pos in the string literal lit, if any.
+// A position on the opening quote is treated as the first character.
+// If multibyte is false, r is a single byte value (from a hex or
+// octal escape) rather than a Unicode code point; see [strconv.UnquoteChar].
+func escapeAt(lit *ast.BasicLit, pos token.Pos) (start, end token.Pos, r rune, multibyte, ok bool) {
+	if len(lit.Value) < 2 || lit.Value[0] != '"' {
+		return // raw string literals have no escape sequences
+	}
+	// The scanner strips carriage returns only from raw string
+	// literals, so lit.Value is exactly the source text.
+	s := lit.Value[1 : len(lit.Value)-1]
+	for i := lit.Pos() + 1; s != ""; {
+		rr, mb, rest, err := strconv.UnquoteChar(s, '"')
+		if err != nil {
+			break // malformed
+		}
+		j := i + token.Pos(len(s)-len(rest)) // i:j is Pos range of what UnquoteChar ate
+		if pos < j {
+			if s[0] != '\\' {
+				break // pos is not within an escape
+			}
+			return i, j, rr, mb, true
+		}
+		i, s = j, rest
+	}
+	return
 }
 
 func hoverReturnStatement(pgf *parsego.File, curReturn inspector.Cursor) (protocol.Range, *hoverResult, error) {
@@ -1177,16 +1213,247 @@ func hoverReturnStatement(pgf *parsego.File, curReturn inspector.Cursor) (protoc
 	var cfg printer.Config
 	fset := token.NewFileSet()
 	buf.WriteString("returns (")
-	for i, field := range funcType.Results.List {
-		if i > 0 {
+	first := true
+	for _, field := range astutil.Fields(funcType.Results) {
+		if !first {
 			buf.WriteString(", ")
 		}
+		first = false
 		cfg.Fprint(&buf, fset, field.Type) // ignore error
 	}
 	buf.WriteByte(')')
 	return rng, &hoverResult{
 		Signature: buf.String(),
 	}, nil
+}
+
+// hoverTypeCase computes hover information for "case" or "default"
+// in a type switch.
+//
+// For each case we report the set of types that match it and are not
+// eclipsed by a prior case.
+//
+// Candidates are drawn from the same package as the named interface
+// type of the switch operand. They are displayed without package
+// qualification. Nil is also a candidate. Large sets are abbreviated.
+//
+// Unless the type is "sealed" (has unexported methods), we must admit
+// possible matches from types in other packages. (Technically even
+// "sealing" is imperfect due to embedding.)
+//
+// Literal cases (concrete types or nil) only get a hover if they are
+// unreachable.
+func hoverTypeCase(pkg *cache.Package, pgf *parsego.File, curCase inspector.Cursor) (protocol.Range, *hoverResult, error) {
+	clause := curCase.Node().(*ast.CaseClause)
+
+	switchType, handled := typeSwitchCaseTypes(pkg.TypesInfo(), curCase, pkg.Types())
+	if switchType == nil {
+		return protocol.Range{}, nil, nil
+	}
+
+	// Concrete cases (case T or nil) get no hover,
+	// unless eclipsed by prior cases.
+	//
+	// TODO(adonovan): for "case T, U:" this returns if T, U are
+	// both unreachable, but we should refine it to report
+	// something if either is unreachable.
+	hasInterfaceType := func(expr ast.Expr) bool {
+		t := pkg.TypesInfo().TypeOf(expr)
+		return t != nil && types.IsInterface(t)
+	}
+	if len(clause.List) > 0 &&
+		len(handled) > 0 &&
+		!slices.ContainsFunc(clause.List, hasInterfaceType) {
+		return protocol.Range{}, nil, nil // only concrete types
+	}
+
+	// A "sealed" interface type has unexported methods.
+	// It can't have implementations in other packages.
+	// (That's not strictly true due to embedding.)
+	sealed := false
+	for m := range types.NewMethodSet(switchType).Methods() {
+		if !m.Obj().Exported() {
+			sealed = true
+			break
+		}
+	}
+
+	formatType := func(t types.Type) string {
+		if b, ok := t.(*types.Basic); ok && b.Kind() == types.UntypedNil {
+			return "nil" // sans "untyped"
+		}
+		return types.TypeString(t, func(*types.Package) string { return "" }) // no package qualifier
+	}
+
+	// Format signature and doc.
+	var sigbuf, docbuf strings.Builder
+	path := switchType.Obj().Pkg().Path()
+	if len(handled) == 0 {
+		if sealed {
+			fmt.Fprintf(&sigbuf, "matches no types")
+			fmt.Fprintf(&docbuf, "Matches no types.")
+		} else {
+			fmt.Fprintf(&sigbuf, "matches no types from %s", path)
+			fmt.Fprintf(&docbuf, "Matches no types from package %s.", path)
+		}
+	} else {
+		atleast := cond(sealed, "", "at least ")
+		fmt.Fprintf(&sigbuf, "matches %s", atleast)
+		fmt.Fprintf(&docbuf, "Matches %sthese %d types from package %s:\n\n", atleast, len(handled), path)
+	}
+	for i, t := range handled {
+		if i > 0 {
+			if i == 3 {
+				fmt.Fprintf(&sigbuf, " + %d more", len(handled)-3)
+				break
+			}
+			sigbuf.WriteString(", ")
+		}
+		sigbuf.WriteString(formatType(t))
+	}
+	for _, t := range handled {
+		fmt.Fprintf(&docbuf, "\t- %s\n", formatType(t))
+	}
+	sig := sigbuf.String()
+	doc := docbuf.String()
+
+	rng, err := pgf.PosRange(clause.Pos(), clause.Colon+1)
+	if err != nil {
+		return protocol.Range{}, nil, err
+	}
+
+	return rng, &hoverResult{
+		Signature:         sig,
+		SingleLine:        sig,
+		Synopsis:          sig,
+		FullDocumentation: doc,
+	}, nil
+}
+
+// typeSwitchCaseTypes returns the set of types handled by the
+// specified type switch case. Candidate types are gathered from the
+// declaring package of the type switch operand's interface type.
+// It also returns the operand type.
+// It returns zero on error.
+func typeSwitchCaseTypes(info *types.Info, curCase inspector.Cursor, currentPkg *types.Package) (named typesinternal.NamedOrAlias, _ []types.Type) {
+	swtch := curCase.Parent().Parent().Node().(*ast.TypeSwitchStmt)
+
+	// Extract switch operand's named interface type.
+	{
+		if swtch.Assign == nil {
+			return nil, nil
+		}
+		var assert *ast.TypeAssertExpr
+		switch stmt := swtch.Assign.(type) {
+		case *ast.AssignStmt:
+			// switch x := x.(type) { ... }
+			if len(stmt.Rhs) == 1 {
+				assert, _ = stmt.Rhs[0].(*ast.TypeAssertExpr)
+			}
+		case *ast.ExprStmt:
+			// switch x.(type) { ... }
+			assert = stmt.X.(*ast.TypeAssertExpr)
+		default:
+		}
+		if assert == nil {
+			return nil, nil
+		}
+		tx := info.TypeOf(assert.X)
+		if tx == nil || !types.IsInterface(tx) {
+			return nil, nil
+		}
+		var ok bool
+		named, ok = tx.(typesinternal.NamedOrAlias)
+		if !ok || named.Obj().Pkg() == nil {
+			return nil, nil // unnamed, built-in type
+		}
+	}
+
+	// Gather accessible package-level defined concrete types
+	// from the interface's package that implement the interface.
+	// Plus nil.
+	var (
+		nilType    = types.Typ[types.UntypedNil]
+		candidates = []types.Type{nilType}
+	)
+	scope := named.Obj().Pkg().Scope()
+	for _, name := range scope.Names() {
+		obj, ok := scope.Lookup(name).(*types.TypeName)
+		if !ok || obj.IsAlias() || types.IsInterface(obj.Type()) {
+			continue
+		}
+		if obj.Pkg() != currentPkg && !obj.Exported() {
+			continue // inaccessible from current package
+		}
+		if types.AssignableTo(obj.Type(), named) {
+			candidates = append(candidates, obj.Type())
+		} else if ptr := types.NewPointer(obj.Type()); types.AssignableTo(ptr, named) {
+			candidates = append(candidates, ptr)
+		}
+	}
+	if len(candidates) == 0 {
+		return nil, nil
+	}
+
+	// Partition candidates across switch clauses in source order.
+	// A candidate is consumed by the first clause that matches it.
+	// Stop when we reach the target clause of interest.
+	target := curCase.Node().(*ast.CaseClause)
+	for _, clause := range swtch.Body.List {
+		clause := clause.(*ast.CaseClause)
+		if len(clause.List) == 0 {
+			// default case handles all remaining candidates.
+			if target == clause {
+				return named, candidates
+			}
+			candidates = nil
+		} else {
+			// case T, ...
+			var handled, remain []types.Type
+			for _, cand := range candidates {
+				matched := false
+				for _, expr := range clause.List {
+					caseType := info.TypeOf(expr)
+
+					// "case nil:" matches only nil and vice versa.
+					if cand == nilType {
+						if types.Identical(caseType, nilType) {
+							matched = true
+							break
+						}
+						continue // only case nil matches nil
+					} else if types.Identical(caseType, nilType) {
+						continue
+					}
+
+					if types.IsInterface(caseType) {
+						// An interface case matches candidates that implement it.
+						if types.AssignableTo(cand, caseType) {
+							matched = true
+							break
+						}
+					} else {
+						// A concrete case matches identical types.
+						if types.Identical(cand, caseType) {
+							matched = true
+							break
+						}
+					}
+				}
+				if matched {
+					handled = append(handled, cand)
+				} else {
+					remain = append(remain, cand)
+				}
+			}
+			if clause == target {
+				return named, handled
+			}
+			candidates = remain
+		}
+	}
+
+	return nil, nil // unreachable?
 }
 
 // hoverEmbed computes hover information for a filepath.Match pattern.
@@ -1253,7 +1520,7 @@ func objectString(obj types.Object, qual types.Qualifier, declPos token.Pos, fil
 		if recv := sig.Recv(); recv != nil {
 			buf.WriteByte('(')
 			if _, ok := recv.Type().(*types.Interface); ok {
-				// gcimporter creates abstract methods of
+				// exportdata.Decode creates abstract methods of
 				// named interfaces using the interface type
 				// (not the named type) as the receiver.
 				// Don't print it in full.
@@ -1575,7 +1842,7 @@ func StdSymbolOf(obj types.Object) *stdlib.Symbol {
 
 	// Handle Method.
 	if fn, _ := obj.(*types.Func); fn != nil {
-		isPtr, named := typesinternal.ReceiverNamed(fn.Signature().Recv())
+		isPtr, named := typesinternal.RecvBase(fn)
 		if named != nil && typesinternal.IsPackageLevel(named.Obj()) {
 			for _, s := range symbols {
 				if s.Kind != stdlib.Method {
@@ -1764,14 +2031,14 @@ func promotedFields(t types.Type, from *types.Package) []promotedField {
 		if !accessibleTo(f, from) {
 			return false
 		}
-		// Check that the field is not shadowed.
-		obj, _, _ := types.LookupFieldOrMethod(t, true, f.Pkg(), f.Name())
-		return obj == f
+		// Check that the field is promoted and not shadowed.
+		obj, index, _ := types.LookupFieldOrMethod(t, true, f.Pkg(), f.Name())
+		return obj == f && len(index) > 1
 	}
 
 	var fields []promotedField
-	var visit func(t types.Type, stack []*types.Named)
-	visit = func(t types.Type, stack []*types.Named) {
+	var visit func(t types.Type, stack []*types.Var)
+	visit = func(t types.Type, stack []*types.Var) {
 		tStruct, ok := typesinternal.Unpointer(t).Underlying().(*types.Struct)
 		if !ok {
 			return
@@ -1780,27 +2047,25 @@ func promotedFields(t types.Type, from *types.Package) []promotedField {
 		for f := range tStruct.Fields() {
 
 			// Handle recursion through anonymous fields.
-			if f.Anonymous() {
-				if _, named := typesinternal.ReceiverNamed(f); named != nil {
-					// If we've already visited this named type
-					// on this path, break the cycle.
-					for _, x := range stack {
-						if x.Origin() == named.Origin() {
-							continue fieldloop
-						}
+			if f.Embedded() {
+				// If we've already visited this embedded field
+				// on this path, break the cycle.
+				for _, x := range stack {
+					if x.Origin() == f.Origin() {
+						continue fieldloop
 					}
-					visit(f.Type(), append(stack, named))
 				}
+				visit(f.Type(), append(stack, f))
 			}
 
 			// Save accessible promoted fields.
 			if len(stack) > 0 && wantField(f) {
 				var path strings.Builder
-				for i, t := range stack {
+				for i, f := range stack {
 					if i > 0 {
 						path.WriteByte('.')
 					}
-					path.WriteString(t.Obj().Name())
+					path.WriteString(f.Name())
 				}
 				fields = append(fields, promotedField{
 					path:  path.String(),

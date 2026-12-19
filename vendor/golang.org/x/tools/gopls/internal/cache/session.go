@@ -5,6 +5,7 @@
 package cache
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -27,6 +28,7 @@ import (
 	"golang.org/x/tools/gopls/internal/util/memoize"
 	"golang.org/x/tools/gopls/internal/util/persistent"
 	"golang.org/x/tools/gopls/internal/vulncheck"
+	"golang.org/x/tools/internal/collection/set"
 	"golang.org/x/tools/internal/event"
 	"golang.org/x/tools/internal/event/keys"
 	"golang.org/x/tools/internal/gocommand"
@@ -107,6 +109,10 @@ func (s *Session) Cache() *Cache {
 // TODO(rfindley): is the logic surrounding this error actually necessary?
 var ErrViewExists = errors.New("view already exists for session")
 
+// ErrSessionShutdown is returned when an operation is attempted on a Session
+// that has been shut down.
+var ErrSessionShutdown = errors.New("session is shut down")
+
 // NewView creates a new View, returning it and its first snapshot. If a
 // non-empty tempWorkspace directory is provided, the View will record a copy
 // of its gopls workspace module in that directory, so that client tooling
@@ -117,7 +123,7 @@ func (s *Session) NewView(ctx context.Context, folder *Folder) (*View, *Snapshot
 	defer s.viewMu.Unlock()
 
 	if s.viewMap == nil {
-		return nil, nil, nil, fmt.Errorf("session is shut down")
+		return nil, nil, nil, ErrSessionShutdown
 	}
 
 	// Querying the file system to check whether
@@ -236,6 +242,7 @@ func (s *Session) createView(ctx context.Context, def *viewDefinition) (*View, *
 		gocmdRunner:          s.gocmdRunner,
 		initialWorkspaceLoad: make(chan struct{}),
 		initializationSema:   make(chan struct{}, 1),
+		reloadSema:           make(chan struct{}, 1),
 		baseCtx:              baseCtx,
 		pkgIndex:             typerefs.NewPackageIndex(),
 		parseCache:           s.parseCache,
@@ -261,11 +268,12 @@ func (s *Session) createView(ctx context.Context, def *viewDefinition) (*View, *
 		files:             newFileMap(),
 		shouldLoad:        new(persistent.Map[PackageID, []PackagePath]),
 		unloadableFiles:   new(persistent.Set[protocol.DocumentURI]),
-		parseModHandles:   new(persistent.Map[protocol.DocumentURI, *memoize.Promise]),
-		parseWorkHandles:  new(persistent.Map[protocol.DocumentURI, *memoize.Promise]),
-		modTidyHandles:    new(persistent.Map[protocol.DocumentURI, *memoize.Promise]),
-		modVulnHandles:    new(persistent.Map[protocol.DocumentURI, *memoize.Promise]),
-		modWhyHandles:     new(persistent.Map[protocol.DocumentURI, *memoize.Promise]),
+		parseModPromises:  new(persistent.Map[protocol.DocumentURI, *memoize.Promise]),
+		parseWorkPromises: new(persistent.Map[protocol.DocumentURI, *memoize.Promise]),
+		parseVetPromises:  new(persistent.Map[protocol.DocumentURI, *memoize.Promise]),
+		modTidyPromises:   new(persistent.Map[protocol.DocumentURI, *memoize.Promise]),
+		modVulnPromises:   new(persistent.Map[protocol.DocumentURI, *memoize.Promise]),
+		modWhyPromises:    new(persistent.Map[protocol.DocumentURI, *memoize.Promise]),
 		moduleUpgrades:    new(persistent.Map[protocol.DocumentURI, map[string]string]),
 		vulns:             new(persistent.Map[protocol.DocumentURI, *vulncheck.Result]),
 	}
@@ -441,6 +449,12 @@ func (s *Session) SnapshotOf(ctx context.Context, uri protocol.DocumentURI) (*Sn
 			return snapshot, release, nil // first valid snapshot
 		}
 	}
+	s.viewMu.Lock()
+	shutdown := s.viewMap == nil
+	s.viewMu.Unlock()
+	if shutdown {
+		return nil, nil, ErrSessionShutdown
+	}
 	return nil, nil, errNoViews
 }
 
@@ -471,7 +485,7 @@ var errNoViews = errors.New("no views")
 // May return (nil, nil) if no best view can be determined.
 func (s *Session) viewOfLocked(ctx context.Context, uri protocol.DocumentURI) (*View, error) {
 	if s.viewMap == nil {
-		return nil, errors.New("session is shut down")
+		return nil, ErrSessionShutdown
 	}
 	v, hit := s.viewMap[uri]
 	if !hit {
@@ -653,11 +667,11 @@ func RelevantViews[V viewDefiner](ctx context.Context, fs file.Source, uri proto
 				pushView(&goPackagesViews, view)
 			}
 		case GoWorkView:
-			if _, ok := def.workspaceModFiles[modURI]; ok || uri == def.gowork {
+			if def.workspaceModFiles.Contains(modURI) || uri == def.gowork {
 				pushView(&workViews, view)
 			}
 		case GoModView:
-			if _, ok := def.workspaceModFiles[modURI]; ok {
+			if def.workspaceModFiles.Contains(modURI) {
 				modViews = append(modViews, view)
 			}
 		case GOPATHView:
@@ -693,6 +707,12 @@ func RelevantViews[V viewDefiner](ctx context.Context, fs file.Source, uri proto
 	return relevantViews, nil
 }
 
+// zeroConfigSupported reports whether the specified file kind
+// is supported by gopls' "zero config" view-selection mechanism.
+func zeroConfigSupported(kind file.Kind) bool {
+	return kind == file.Go || kind == file.Asm
+}
+
 // matchingView returns the View or viewDefinition out of relevantViews that
 // matches the given file's build constraints, or nil if no match is found.
 //
@@ -710,17 +730,19 @@ func matchingView[V viewDefiner](fh file.Handle, relevantViews []V) V {
 
 	content, err := fh.Content()
 
-	// Port matching doesn't apply to non-go files, or files that no longer exist.
+	// Port matching applies only to existing Go and assembly files.
 	// Note that the behavior here on non-existent files shouldn't matter much,
 	// since there will be a subsequent failure.
-	if fileKind(fh) != file.Go || err != nil {
+	kind := fileKind(fh)
+	if err != nil || // file does not exist
+		!zeroConfigSupported(kind) {
 		return relevantViews[0]
 	}
 
 	// Find the first view that matches constraints.
 	// Content trimming is nontrivial, so do this outside of the loop below.
 	path := fh.URI().Path()
-	content = trimContentForPortMatch(content)
+	content = buildConstraintFile(kind, content)
 	for _, v := range relevantViews {
 		def := v.definition()
 		viewPort := port{def.GOOS(), def.GOARCH()}
@@ -738,7 +760,7 @@ func (s *Session) ResetView(ctx context.Context, uri protocol.DocumentURI) (*Vie
 	defer s.viewMu.Unlock()
 
 	if s.viewMap == nil {
-		return nil, fmt.Errorf("session is shut down")
+		return nil, ErrSessionShutdown
 	}
 
 	view, err := s.viewOfLocked(ctx, uri.Clean())
@@ -778,7 +800,7 @@ func (s *Session) DidModifyFiles(ctx context.Context, modifications []file.Modif
 
 	// Short circuit the logic below if s is shut down.
 	if s.viewMap == nil {
-		return nil, fmt.Errorf("session is shut down")
+		return nil, ErrSessionShutdown
 	}
 
 	// Update overlays.
@@ -801,16 +823,15 @@ func (s *Session) DidModifyFiles(ctx context.Context, modifications []file.Modif
 	// Views, but since we always have a default View for each folder, this
 	// works for now.
 	var folders []*Folder // preserve folder order
-	workspaceFileGlobsSet := make(map[string]bool)
-	seen := make(map[*Folder]unit)
+	workspaceFileGlobsSet := make(set.Set[string])
+	seen := make(set.Set[*Folder])
 	for _, v := range s.views {
-		if _, ok := seen[v.folder]; ok {
+		if !seen.Insert(v.folder) {
 			continue
 		}
-		seen[v.folder] = unit{}
 		folders = append(folders, v.folder)
 		for _, glob := range v.folder.Options.WorkspaceFiles {
-			workspaceFileGlobsSet[glob] = true
+			workspaceFileGlobsSet.Insert(glob)
 		}
 	}
 	workspaceFileGlobs := slices.Collect(maps.Keys(workspaceFileGlobsSet))
@@ -846,10 +867,11 @@ func (s *Session) DidModifyFiles(ctx context.Context, modifications []file.Modif
 		// However, extracting the build comment is nontrivial, so we don't want to
 		// pay this cost when e.g. processing a bunch of on-disk changes due to a
 		// branch change. Be careful to only do this if both files are open Go
-		// files.
-		if old, ok := replaced[c.URI]; ok && !checkViews && fileKind(fh) == file.Go {
+		// or assembly files.
+		kind := fileKind(fh)
+		if old, ok := replaced[c.URI]; ok && !checkViews && zeroConfigSupported(kind) {
 			if new, ok := fh.(*overlay); ok {
-				if buildComment(old.content) != buildComment(new.content) {
+				if !bytes.Equal(buildConstraintFile(kind, old.content), buildConstraintFile(kind, new.content)) {
 					checkViews = true
 				}
 			}
@@ -880,7 +902,7 @@ func (s *Session) DidModifyFiles(ctx context.Context, modifications []file.Modif
 			// could report a bug, but it's not really a bug.
 			event.Error(ctx, "selecting new views", err)
 		} else {
-			kept := make(map[*View]unit)
+			kept := make(set.Set[*View])
 			var newViews []*View
 			for _, def := range defs {
 				var newView *View
@@ -888,7 +910,7 @@ func (s *Session) DidModifyFiles(ctx context.Context, modifications []file.Modif
 				for _, v := range s.views {
 					if viewDefinitionsEqual(def, v.viewDefinition) {
 						newView = v
-						kept[v] = unit{}
+						kept.Insert(v)
 						break
 					}
 				}
@@ -900,7 +922,7 @@ func (s *Session) DidModifyFiles(ctx context.Context, modifications []file.Modif
 				newViews = append(newViews, newView)
 			}
 			for _, v := range s.views {
-				if _, ok := kept[v]; !ok {
+				if !kept.Contains(v) {
 					v.shutdown()
 				}
 			}
@@ -966,10 +988,10 @@ func (s *Session) ExpandModificationsToDirectories(ctx context.Context, changes 
 	// we don't need to invalidate them.
 	var result []file.Modification
 	for _, c := range changes {
-		expanded := make(map[protocol.DocumentURI]bool)
+		expanded := make(set.Set[protocol.DocumentURI])
 		for _, snapshot := range snapshots {
 			for _, uri := range snapshot.filesInDir(c.URI) {
-				expanded[uri] = true
+				expanded.Insert(uri)
 			}
 		}
 		if len(expanded) == 0 {
@@ -1141,21 +1163,19 @@ func (b brokenFile) ModTime() (time.Time, error) { return time.Time{}, b.err }
 // Consider the case where we incidentally read a file, then it moved outside
 // of an active module, and subsequently changed: we would still observe the
 // original file state.
-func (s *Session) FileWatchingGlobPatterns(ctx context.Context) map[protocol.RelativePattern]unit {
+func (s *Session) FileWatchingGlobPatterns(ctx context.Context) set.Set[protocol.RelativePattern] {
 	s.viewMu.Lock()
 	defer s.viewMu.Unlock()
 
 	// Always watch files that may change the set of views.
-	patterns := map[protocol.RelativePattern]unit{
-		{Pattern: "**/*.{mod,work}"}: {},
-	}
+	patterns := set.Of(protocol.RelativePattern{Pattern: "**/*.{mod,work}"})
 
 	for _, view := range s.views {
 		snapshot, release, err := view.Snapshot()
 		if err != nil {
 			continue // view is shut down; continue with others
 		}
-		maps.Copy(patterns, snapshot.fileWatchingGlobPatterns())
+		patterns.UnionWith(snapshot.fileWatchingGlobPatterns())
 		release()
 	}
 	return patterns
@@ -1174,6 +1194,13 @@ func (s *Session) OrphanedFileDiagnostics(ctx context.Context) (map[protocol.Doc
 		// (Previously, it was possible to get all the way to packages.Load on a cancelled context)
 		return nil, err
 	}
+	s.viewMu.Lock()
+	if s.viewMap == nil {
+		s.viewMu.Unlock()
+		return nil, ErrSessionShutdown
+	}
+	s.viewMu.Unlock()
+
 	// Note: diagnostics holds a slice for consistency with other diagnostic
 	// funcs.
 	diagnostics := make(map[protocol.DocumentURI][]*Diagnostic)

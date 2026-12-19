@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"go/types"
 	"io"
 	"log"
 	"maps"
@@ -41,10 +42,12 @@ import (
 	"golang.org/x/tools/gopls/internal/util/tokeninternal"
 	"golang.org/x/tools/gopls/internal/vulncheck"
 	"golang.org/x/tools/gopls/internal/vulncheck/scan"
+	"golang.org/x/tools/internal/collection/set"
 	"golang.org/x/tools/internal/diff"
 	"golang.org/x/tools/internal/event"
 	"golang.org/x/tools/internal/gocommand"
 	"golang.org/x/tools/internal/jsonrpc2"
+	"golang.org/x/tools/internal/typesinternal"
 )
 
 func (s *server) ExecuteCommand(ctx context.Context, params *protocol.ExecuteCommandParams) (any, error) {
@@ -87,7 +90,25 @@ func (s *server) ExecuteCommand(ctx context.Context, params *protocol.ExecuteCom
 		s:      s,
 		params: params,
 	}
-	return command.Dispatch(ctx, params, handler)
+	result, err := command.Dispatch(ctx, params, handler)
+	if err != nil {
+		if errors.Is(err, command.ErrPendingAnswer) {
+			// Pending error indicates the command needs additional information
+			// from the language client which should never happen as the answers
+			// should be collected before reaching here through "command/resolve".
+			return nil, fmt.Errorf("internal error, command requires additional information: %w", err)
+		}
+		return nil, err
+	}
+
+	// A command produces either a value, which is reported to the client as
+	// the command's result, or a [command.Action], the effect it computed but
+	// did not perform. Perform it now and report nothing, since an Action is
+	// of no use to the client.
+	if action, ok := result.(command.Action); ok {
+		return nil, action.Perform(ctx)
+	}
+	return result, nil
 }
 
 type commandHandler struct {
@@ -127,7 +148,7 @@ func (h *commandHandler) Modules(ctx context.Context, args command.ModulesArgs) 
 	// [Session.SnapshotOf] doesn't work on directories. Thus we check every
 	// view.
 	var result command.ModulesResult
-	seen := map[protocol.DocumentURI]bool{}
+	seen := make(set.Set[protocol.DocumentURI])
 	for _, v := range h.s.session.Views() {
 		s, release, err := v.Snapshot()
 		if err != nil {
@@ -141,10 +162,9 @@ func (h *commandHandler) Modules(ctx context.Context, args command.ModulesArgs) 
 			}
 
 			// Deduplicate
-			if seen[modFile] {
+			if !seen.Insert(modFile) {
 				continue
 			}
-			seen[modFile] = true
 
 			fh, err := s.ReadFile(ctx, modFile)
 			if err != nil {
@@ -281,7 +301,7 @@ func (h *commandHandler) Packages(ctx context.Context, args command.PackagesArgs
 func (h *commandHandler) MaybePromptForTelemetry(ctx context.Context) error {
 	// if the server's TelemetryPrompt is true, it's likely the server already
 	// handled prompting for it. Don't try to prompt again.
-	if !h.s.options.TelemetryPrompt {
+	if !h.s.Options().TelemetryPrompt {
 		go h.s.maybePromptForTelemetry(ctx, true)
 	}
 	return nil
@@ -319,7 +339,7 @@ func (c *commandHandler) AddTest(ctx context.Context, loc protocol.Location) (*p
 		}
 
 		if show != nil {
-			showDocumentImpl(ctx, c.s.client, protocol.URI(show.URI), &show.Range, c.s.options)
+			showDocumentImpl(ctx, c.s.client, protocol.URI(show.URI), &show.Range, c.s.Options())
 		}
 		return nil
 	})
@@ -412,7 +432,7 @@ func (c *commandHandler) run(ctx context.Context, cfg commandConfig, run command
 	ctx, cancel := context.WithCancel(context.WithoutCancel(ctx))
 	if cfg.progress != "" {
 		header := ""
-		if _, ok := c.s.options.SupportedWorkDoneProgressFormats[cfg.progressStyle]; ok && cfg.progressStyle != "" {
+		if c.s.Options().SupportedWorkDoneProgressFormats.Contains(cfg.progressStyle) && cfg.progressStyle != "" {
 			header = fmt.Sprintf("style: %s\n\n", cfg.progressStyle)
 		}
 		deps.work = c.s.progress.Start(ctx, cfg.progress, header+"Running...", c.params.WorkDoneToken, cancel)
@@ -425,6 +445,11 @@ func (c *commandHandler) run(ctx context.Context, cfg commandConfig, run command
 			switch {
 			case errors.Is(err, context.Canceled):
 				deps.work.End(ctx, CommandCanceled)
+			case errors.Is(err, command.ErrPendingAnswer):
+				// The command asked the user a question and did nothing
+				// else. That is not a failure: it runs again, and reports
+				// its outcome, once the answer arrives.
+				deps.work.End(ctx, CommandCompleted)
 			case err != nil:
 				event.Error(ctx, "command error", err)
 				deps.work.End(ctx, CommandFailed)
@@ -673,7 +698,7 @@ func (c *commandHandler) RemoveDependency(ctx context.Context, args command.Remo
 		// without checking if the module is tidy.
 		if args.OnlyDiagnostic {
 			return c.s.runGoModUpdateCommands(ctx, deps.snapshot, args.URI, func(invoke func(...string) (*bytes.Buffer, error)) error {
-				if err := runGoGetModule(invoke, false, []string{args.ModulePath + "@none"}); err != nil {
+				if err := runGoGetModule(invoke, false, []string{"--", args.ModulePath + "@none"}); err != nil {
 					return err
 				}
 				_, err := invoke("mod", "tidy")
@@ -889,7 +914,7 @@ func (c *commandHandler) GoGetPackage(ctx context.Context, args command.GoGetPac
 		defer cleanupModDir()
 
 		inv, cleanupInvocation, err := snapshot.GoCommandInvocation(cache.NetworkOK, modURI.DirPath(), "list",
-			[]string{"-f", "{{.Module.Path}}@{{.Module.Version}}", "-mod=mod", "-modfile=" + filepath.Join(tempDir, "go.mod"), args.Pkg},
+			[]string{"-f", "{{.Module.Path}}@{{.Module.Version}}", "-mod=mod", "-modfile=" + filepath.Join(tempDir, "go.mod"), "--", args.Pkg},
 			"GOWORK=off",
 		)
 		if err != nil {
@@ -907,7 +932,7 @@ func (c *commandHandler) GoGetPackage(ctx context.Context, args command.GoGetPac
 					return err
 				}
 			}
-			_, err := invoke(append([]string{"get", "-d"}, args.Pkg)...)
+			_, err := invoke("get", "-d", "--", args.Pkg)
 			return err
 		})
 	})
@@ -984,6 +1009,7 @@ func computeEditChange(ctx context.Context, snapshot *cache.Snapshot, uri protoc
 	return protocol.DocumentChangeEdit(fh, textedits), nil
 }
 
+// TODO(hxjiang): hide from command bodies; effects belong in an Action.
 func applyChanges(ctx context.Context, cli protocol.Client, changes []protocol.DocumentChange) error {
 	if len(changes) == 0 {
 		return nil
@@ -1000,12 +1026,27 @@ func applyChanges(ctx context.Context, cli protocol.Client, changes []protocol.D
 	return nil
 }
 
+// applyEdits is the deferred form of [applyChanges]: a command returns one to
+// have the edits applied once it has completed successfully.
+type applyEdits struct {
+	cli     protocol.Client
+	changes []protocol.DocumentChange
+}
+
+var _ command.Action = applyEdits{}
+
+func (a applyEdits) Perform(ctx context.Context) error {
+	return applyChanges(ctx, a.cli, a.changes)
+}
+
 func runGoGetModule(invoke func(...string) (*bytes.Buffer, error), addRequire bool, args []string) error {
 	if addRequire {
 		if err := addModuleRequire(invoke, args); err != nil {
 			return err
 		}
 	}
+	// args may contain flags, so we cannot insert "--" here;
+	// callers that pass module paths must do so.
 	_, err := invoke(append([]string{"get", "-d"}, args...)...)
 	return err
 }
@@ -1015,13 +1056,27 @@ func addModuleRequire(invoke func(...string) (*bytes.Buffer, error), args []stri
 	// `// indirect` comment we may not want. The only way to avoid it
 	// is to add the require as direct first. Then we can use go get to
 	// update go.sum and tidy up.
-	_, err := invoke(append([]string{"mod", "edit", "-require"}, args...)...)
+	//
+	// Each argument is attached to its own -require flag, so that no
+	// argument can be interpreted as a separate flag or as the go.mod
+	// file name. A "--" argument (a separator intended for go get)
+	// is ignored.
+	cmd := []string{"mod", "edit"}
+	for _, arg := range args {
+		if arg == "--" {
+			continue
+		}
+		cmd = append(cmd, "-require="+arg)
+	}
+	_, err := invoke(cmd...)
 	return err
 }
 
 // TODO(rfindley): inline.
 func (s *server) getUpgrades(ctx context.Context, snapshot *cache.Snapshot, uri protocol.DocumentURI, modules []string) (map[string]string, error) {
-	args := append([]string{"-mod=readonly", "-m", "-u", "-json"}, modules...)
+	// A module path may begin with a dash, so the paths must be
+	// preceded by "--" lest they be interpreted as flags.
+	args := append([]string{"-mod=readonly", "-m", "-u", "-json", "--"}, modules...)
 	inv, cleanup, err := snapshot.GoCommandInvocation(cache.NetworkOK, uri.DirPath(), "list", args)
 	if err != nil {
 		return nil, err
@@ -1258,10 +1313,10 @@ func (c *commandHandler) Vulncheck(ctx context.Context, args command.VulncheckAr
 		commandResult.Result = result
 		commandResult.Token = deps.work.Token()
 
-		affecting := make(map[string]bool, len(result.Entries))
+		affecting := make(set.Set[string], len(result.Entries))
 		for _, finding := range result.Findings {
 			if len(finding.Trace) > 1 { // at least 2 frames if callstack exists (vulnerability, entry)
-				affecting[finding.OSV] = true
+				affecting.Insert(finding.OSV)
 			}
 		}
 		if len(affecting) == 0 {
@@ -1292,6 +1347,10 @@ func (c *commandHandler) Vulncheck(ctx context.Context, args command.VulncheckAr
 // TODO(golang/vscode-go#3572)
 // TODO(hxjiang): deprecate gopls.run_govulncheck.
 func (c *commandHandler) RunGovulncheck(ctx context.Context, args command.VulncheckArgs) (command.RunVulncheckResult, error) {
+	if args.URI == "" {
+		return command.RunVulncheckResult{}, errors.New("VulncheckArgs is missing URI field")
+	}
+
 	// Deduplicate the RunGovulncheck command so only one is running at a time.
 	if !c.s.runGovulncheckInProgress.CompareAndSwap(false, true) {
 		c.s.client.ShowMessage(ctx, &protocol.ShowMessageParams{
@@ -1299,12 +1358,6 @@ func (c *commandHandler) RunGovulncheck(ctx context.Context, args command.Vulnch
 			Message: "A govulncheck scan is already in progress.",
 		})
 		return command.RunVulncheckResult{}, nil
-	}
-
-	defer c.s.runGovulncheckInProgress.Store(false)
-
-	if args.URI == "" {
-		return command.RunVulncheckResult{}, errors.New("VulncheckArgs is missing URI field")
 	}
 
 	// Return the workdone token so that clients can identify when this
@@ -1318,6 +1371,7 @@ func (c *commandHandler) RunGovulncheck(ctx context.Context, args command.Vulnch
 		requireSave: true, // govulncheck cannot honor overlays
 		forURI:      args.URI,
 	}, func(ctx context.Context, deps commandDeps) error {
+		defer c.s.runGovulncheckInProgress.Store(false)
 		tokenChan <- deps.work.Token()
 
 		workDoneWriter := progress.NewWorkDoneWriter(ctx, deps.work)
@@ -1326,10 +1380,10 @@ func (c *commandHandler) RunGovulncheck(ctx context.Context, args command.Vulnch
 			return err
 		}
 
-		affecting := make(map[string]bool, len(result.Entries))
+		affecting := make(set.Set[string], len(result.Entries))
 		for _, finding := range result.Findings {
 			if len(finding.Trace) > 1 { // at least 2 frames if callstack exists (vulnerability, entry)
-				affecting[finding.OSV] = true
+				affecting.Insert(finding.OSV)
 			}
 		}
 		if len(affecting) == 0 {
@@ -1346,6 +1400,7 @@ func (c *commandHandler) RunGovulncheck(ctx context.Context, args command.Vulnch
 		return nil
 	})
 	if err != nil {
+		c.s.runGovulncheckInProgress.Store(false)
 		return command.RunVulncheckResult{}, err
 	}
 	select {
@@ -1457,7 +1512,7 @@ func collectViewStats(ctx context.Context, view *cache.View) (command.ViewStats,
 func collectPackageStats(mps []*metadata.Package) command.PackageStats {
 	var stats command.PackageStats
 	stats.Packages = len(mps)
-	modules := make(map[string]bool)
+	modules := make(set.Set[string])
 
 	for _, mp := range mps {
 		n := len(mp.CompiledGoFiles)
@@ -1466,7 +1521,7 @@ func collectPackageStats(mps []*metadata.Package) command.PackageStats {
 			stats.LargestPackage = n
 		}
 		if mp.Module != nil {
-			modules[mp.Module.Path] = true
+			modules.Insert(mp.Module.Path)
 		}
 	}
 	stats.Modules = len(modules)
@@ -1559,6 +1614,8 @@ func (c *commandHandler) invokeGoWork(ctx context.Context, viewDir, gowork strin
 //
 // It reports whether it succeeded. If it fails, it writes an error to
 // the server log, so most callers can safely ignore the result.
+//
+// TODO(hxjiang): hide from command bodies; effects belong in an Action.
 func showMessage(ctx context.Context, cli protocol.Client, typ protocol.MessageType, message string) bool {
 	err := cli.ShowMessage(ctx, &protocol.ShowMessageParams{
 		Type:    typ,
@@ -1576,6 +1633,8 @@ func showMessage(ctx context.Context, cli protocol.Client, typ protocol.MessageT
 //
 // If the client does not support window/showDocument, a window/showMessage
 // request is instead used, with the format "$title: open your browser to $url".
+//
+// TODO(hxjiang): hide from command bodies; effects belong in an Action.
 func openClientBrowser(ctx context.Context, cli protocol.Client, title string, url protocol.URI, opts *settings.Options) {
 	if opts.ShowDocumentSupported {
 		showDocumentImpl(ctx, cli, url, nil, opts)
@@ -1595,6 +1654,8 @@ func openClientBrowser(ctx context.Context, cli protocol.Client, title string, u
 //
 // Note that VS Code 1.87.2 doesn't currently raise the window; this is
 // https://github.com/microsoft/vscode/issues/207634
+//
+// TODO(hxjiang): hide from command bodies; effects belong in an Action.
 func openClientEditor(ctx context.Context, cli protocol.Client, loc protocol.Location, opts *settings.Options) {
 	if !opts.ShowDocumentSupported {
 		return // no op
@@ -1602,6 +1663,7 @@ func openClientEditor(ctx context.Context, cli protocol.Client, loc protocol.Loc
 	showDocumentImpl(ctx, cli, protocol.URI(loc.URI), &loc.Range, opts)
 }
 
+// TODO(hxjiang): hide from command bodies; effects belong in an Action.
 func showDocumentImpl(ctx context.Context, cli protocol.Client, url protocol.URI, rangeOpt *protocol.Range, opts *settings.Options) {
 	if !opts.ShowDocumentSupported {
 		return // no op
@@ -1683,18 +1745,17 @@ func (c *commandHandler) DiagnoseFiles(ctx context.Context, args command.Diagnos
 		ctx, done := event.Start(ctx, "commandHandler.DiagnoseFiles")
 		defer done()
 
-		snapshots := make(map[*cache.Snapshot]bool)
+		snapshots := make(set.Set[*cache.Snapshot])
 		for _, uri := range args.Files {
 			fh, snapshot, release, err := c.s.session.FileOf(ctx, uri)
 			if err != nil {
 				return err
 			}
-			if snapshots[snapshot] || snapshot.FileKind(fh) != file.Go {
+			if snapshot.FileKind(fh) != file.Go || !snapshots.Insert(snapshot) {
 				release()
 				continue
 			}
 			defer release()
-			snapshots[snapshot] = true
 		}
 
 		var wg sync.WaitGroup
@@ -1814,56 +1875,85 @@ func optionsStringToMap(options string) (map[string][]string, error) {
 	return optionsMap, nil
 }
 
-func (c *commandHandler) ImplementInterface(ctx context.Context, args command.ImplementInterfaceArgs, params *protocol.InteractiveParams) error {
-	return c.run(ctx, commandConfig{
+func (c *commandHandler) ImplementInterface(ctx context.Context, args command.ImplementInterfaceArgs, params *protocol.InteractiveParams) (action command.Action, err error) {
+	err = c.run(ctx, commandConfig{
 		progress: "Implement interface X",
 		forURI:   args.Location.URI,
 	}, func(ctx context.Context, deps commandDeps) error {
-		iface, err := golang.FormAnswer[string](params, "interface")
-		if err != nil {
+		// TODO(hxjiang): consider passing ctx and snapshot to convert functions during
+		// initialization (e.g. via NewDialog), as question conversion often needs file info.
+		d := golang.NewDialog(c.s.Options().ClientOptions, params)
+		iface := d.Ask(golang.InterfaceQuestion.WithConvert(golang.ConvertInterface(ctx, deps.snapshot)))
+		if err := d.Check(); err != nil {
 			return err
 		}
+
+		// Uninstantiated interface, ask user the type params.
+		var typeArgs []types.Type
+		for range iface.TypeParams().Len() {
+			typ := d.Ask(golang.TypeParamQuestion.WithConvert(golang.ConvertTypeParam(ctx, deps.snapshot)))
+			typeArgs = append(typeArgs, typ)
+		}
+		if err := d.Check(); err != nil {
+			return err
+		}
+
+		if len(typeArgs) > 0 {
+			inst, err := types.Instantiate(nil, iface, typeArgs, true)
+			if err != nil {
+				return err
+			}
+			iface = inst.(typesinternal.NamedOrAlias)
+		}
+
+		// iface is a valid (and instantiated, if generic) interface.
 
 		edits, err := golang.ImplementInterface(ctx, deps.snapshot, args.Location, iface)
 		if err != nil {
 			return err
 		}
-		return applyChanges(ctx, c.s.client, edits)
+		action = applyEdits{c.s.client, edits}
+		return nil
 	})
+	return action, err
 }
 
-func (c *commandHandler) ModifyTags(ctx context.Context, args command.ModifyTagsArgs, params *protocol.InteractiveParams) error {
-	return c.run(ctx, commandConfig{
+func (c *commandHandler) ModifyTags(ctx context.Context, args command.ModifyTagsArgs, params *protocol.InteractiveParams) (action command.Action, err error) {
+	err = c.run(ctx, commandConfig{
 		progress: "Modifying tags",
 		forURI:   args.URI,
 	}, func(ctx context.Context, deps commandDeps) error {
-		if len(params.FormAnswers) > 0 {
-			switch args.Modification {
-			case "add":
-				tags, err := golang.FormAnswer[string](params, "tags")
-				if err != nil {
+		// Ask the user which tags to modify, unless the arguments already say
+		// (as they do when the client cannot present a dialog: the code action
+		// then bakes its choice into them; see [golang.CodeActions]).
+		switch args.Modification {
+		case "add":
+			if args.Add == "" && args.AddOptions == "" { // not sure what to add
+				d := golang.NewDialog(c.s.Options().ClientOptions, params)
+				tags := d.Ask(golang.AddTagsQuestion)
+				transform := d.Ask(golang.TransformQuestion)
+				if err := d.Check(); err != nil {
 					return err
 				}
-				args.Add, err = golang.SanitizeTags(tags)
-				if err != nil {
-					return err
-				}
-				args.Transform, err = golang.FormAnswer[string](params, "transform")
-				if err != nil {
-					return err
-				}
-			case "remove":
-				tags, err := golang.FormAnswer[string](params, "tags")
-				if err != nil {
-					return err
-				}
-				args.Remove, err = golang.SanitizeTags(tags)
-				if err != nil {
-					return err
-				}
-			default:
-				return fmt.Errorf("unsupported modify tags operation: %s", args.Modification)
+
+				// tags and transform are provided and valid.
+
+				args.Add, args.Transform = tags, transform
 			}
+		case "remove":
+			if args.Remove == "" && args.RemoveOptions == "" && !args.Clear { // not sure what to remove
+				d := golang.NewDialog(c.s.Options().ClientOptions, params)
+				tags := d.Ask(golang.RemoveTagsQuestion)
+				if err := d.Check(); err != nil {
+					return err
+				}
+
+				// tags is provided and valid.
+
+				args.Remove = tags
+			}
+		default:
+			return fmt.Errorf("unsupported modify tags operation: %s", args.Modification)
 		}
 
 		m := &modifytags.Modification{
@@ -1912,8 +2002,55 @@ func (c *commandHandler) ModifyTags(ctx context.Context, args command.ModifyTags
 		if err != nil {
 			return err
 		}
-		return applyChanges(ctx, c.s.client, changes)
+		action = applyEdits{c.s.client, changes}
+		return nil
 	})
+	return action, err
+}
+
+func (c *commandHandler) DragonSlayer(ctx context.Context, args command.DragonSlayerArgs, params *protocol.InteractiveParams) (command.Action, error) {
+	d := golang.NewDialog(c.s.Options().ClientOptions, params)
+	won, msg, err := golang.DragonSlayer(d)
+	if err != nil {
+		return nil, err
+	}
+	if won {
+		return openURIAction{c.s.client, msg, "https://www.google.com/search?udm=2&q=slain+dragon", c.s.Options()}, nil
+	}
+	return showMessageAction{c.s.client, protocol.Info, msg}, nil
+}
+
+// TODO(hxjiang): find a better place for these [command.Action]
+// implementations (openURIAction, showMessageAction, and applyEdits), such as a
+// dedicated file or alongside [command.Action] itself.
+
+var _ command.Action = openURIAction{}
+
+// openURIAction is the deferred form of [openClientBrowser].
+type openURIAction struct {
+	cli   protocol.Client
+	title string
+	url   protocol.URI
+	opts  *settings.Options
+}
+
+func (a openURIAction) Perform(ctx context.Context) error {
+	openClientBrowser(ctx, a.cli, a.title, a.url, a.opts)
+	return nil
+}
+
+var _ command.Action = showMessageAction{}
+
+// showMessageAction is the deferred form of [showMessage].
+type showMessageAction struct {
+	cli protocol.Client
+	typ protocol.MessageType
+	msg string
+}
+
+func (a showMessageAction) Perform(ctx context.Context) error {
+	showMessage(ctx, a.cli, a.typ, a.msg)
+	return nil
 }
 
 func parseTransform(input string) (modifytags.Transform, error) {
@@ -1937,20 +2074,84 @@ func parseTransform(input string) (modifytags.Transform, error) {
 	}
 }
 
-func (c *commandHandler) MoveType(ctx context.Context, args command.MoveTypeArgs) error {
-	err := c.run(ctx, commandConfig{
-		forURI: args.Location.URI,
+func (c *commandHandler) MoveDeclaration(ctx context.Context, args command.MoveDeclarationArgs, params *protocol.InteractiveParams) (action command.Action, err error) {
+	if len(args.Locations) == 0 {
+		return nil, fmt.Errorf("no declarations to move")
+	}
+	var movingLoc protocol.Location
+	err = c.run(ctx, commandConfig{
+		forURI: args.Locations[0].URI,
 	}, func(ctx context.Context, deps commandDeps) error {
-		// TODO(mkalil): implement with interactive params
-		destFile := filepath.Join(args.Location.URI.DirPath(), "otherpkg", "destfile.go")
-		destURI := protocol.URIFromPath(destFile)
-		changes, rng, err := golang.MoveType(ctx, deps.fh, deps.snapshot, args.Location, destURI)
+		var destURI protocol.DocumentURI
+		if args.Destination != "" {
+			// Non-interactive move (from the gopls CLI).
+			var err error
+			destURI, err = golang.MoveDeclarationDest(string(args.Destination))
+			if err != nil {
+				return err
+			}
+		} else {
+			d := golang.NewDialog(c.s.Options().ClientOptions, params)
+			destURI = d.Ask(golang.MoveDeclarationFileQuestion)
+			if err := d.Check(); err != nil {
+				return err
+			}
+		}
+
+		changes, loc, err := golang.MoveDeclaration(ctx, deps.snapshot, deps.fh, destURI, args.Locations)
 		if err != nil {
 			return err
 		}
-		// Open the file where the type was moved to.
-		showDocumentImpl(ctx, c.s.client, protocol.URI(destURI), &rng.Range, c.s.options)
-		return applyChanges(ctx, c.s.client, changes)
+		movingLoc = loc
+		action = applyEdits{c.s.client, changes}
+		showDocumentImpl(ctx, c.s.client, protocol.URI(movingLoc.URI), &movingLoc.Range, c.s.Options())
+		// Open the file where the declaration was moved to. TODO(hxjiang): This
+		// only works for moves to existing files. For a new file, the edits haven't
+		// been applied yet so the file hasn't been created. How to fix this?
+		return nil
 	})
-	return err
+	return action, err
+}
+
+func (c *commandHandler) ResolveTarget(ctx context.Context, args command.ResolveTargetParams) (command.ResolveTargetResult, error) {
+	var result command.ResolveTargetResult
+	err := c.run(ctx, commandConfig{
+		forURI: args.TextDocument.URI,
+	}, func(ctx context.Context, deps commandDeps) error {
+		res, err := golang.ResolveTarget(ctx, deps.snapshot, args)
+		if err != nil {
+			return err
+		}
+		result = res
+		return nil
+	})
+
+	// sort matches for determinism
+	sort.SliceStable(result.Matches, func(i, j int) bool {
+		iv, jv := result.Matches[i], result.Matches[j]
+		// In order of precedence, sort by name, then URI, then line number.
+		if iv.Name != jv.Name {
+			return iv.Name < jv.Name
+		} else if iv.Location.URI != jv.Location.URI {
+			return iv.Location.URI < jv.Location.URI
+		}
+		return iv.Location.Range.Start.Line < jv.Location.Range.Start.Line
+	})
+
+	return result, err
+}
+
+func (c *commandHandler) Inspect(ctx context.Context, args command.InspectArgs) (command.InspectResult, error) {
+	var result command.InspectResult
+	err := c.run(ctx, commandConfig{
+		forURI: args.Location.URI,
+	}, func(ctx context.Context, deps commandDeps) error {
+		res, err := golang.Inspect(ctx, deps.snapshot, deps.fh, args)
+		if err != nil {
+			return err
+		}
+		result = res
+		return nil
+	})
+	return result, err
 }

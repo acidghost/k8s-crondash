@@ -17,11 +17,21 @@ package command
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 
 	"golang.org/x/tools/gopls/internal/protocol"
 	"golang.org/x/tools/gopls/internal/vulncheck"
 )
+
+// ErrPendingAnswer reports that a command asked the user something and the
+// answer has not arrived. It is not a failure: the command has done nothing
+// yet, and runs again once the user has answered.
+//
+// The questions travel in the command's [*protocol.InteractiveParams]; see the
+// [Interface] contract below, and [protocol.Server.ResolveCommand] for the
+// handshake that collects the answers.
+var ErrPendingAnswer = errors.New("waiting for an answer")
 
 // Interface defines the interface gopls exposes for the
 // workspace/executeCommand request.
@@ -41,6 +51,17 @@ import (
 //
 //  2. Methods must return either error or (T, error), where T is a
 //     JSON serializable type.
+//
+//     T may instead be [Action], in which case the method reports no result
+//     to the client: the Action is performed by the dispatcher and is not
+//     marshaled. A command whose T is an Action must not mutate the user's
+//     workspace itself -- it must not apply edits or reveal documents -- but
+//     return an Action that does so. See [Action].
+//
+//     A command that cannot proceed until the user has answered something
+//     asks through its [*protocol.InteractiveParams] and returns
+//     [ErrPendingAnswer]. Asking is not a failure: the command has done
+//     nothing yet, and runs again once the answers arrive.
 //
 //  3. The first line of the doc string is special.
 //     Everything after the colon is considered the command 'Title'.
@@ -204,7 +225,7 @@ type Interface interface {
 	// runner.
 	StopProfile(context.Context, StopProfileArgs) (StopProfileResult, error)
 
-	// GoVulncheck: run vulncheck synchronously.
+	// Vulncheck: run vulncheck synchronously.
 	//
 	// Run vulnerability check (`govulncheck`).
 	//
@@ -325,17 +346,40 @@ type Interface interface {
 	// called on a path that has not already been loaded.
 	Modules(context.Context, ModulesArgs) (ModulesResult, error)
 
+	// Inspect: Return structured data about a definition location
+	//
+	// This command is similar to Go's hover result but instead returns
+	// the info in a structured form.
+	//
+	// This command is experimental and intended for internal use only.
+	Inspect(context.Context, InspectArgs) (InspectResult, error)
+
+	// ResolveTarget: Resolve a target query to it's definition.
+	//
+	// This command will resolve targets for the closest & longest matching
+	// package in the workspace, returning multiple only if there is unresolvable
+	// ambiguity.
+	//
+	// See here for a full description of the query logic:
+	//  https://go.dev/gopls/design/design/gopls-cli#target-symbol-resolution
+	ResolveTarget(context.Context, ResolveTargetParams) (ResolveTargetResult, error)
+
 	// PackageSymbols: Return information about symbols in the given file's package.
 	PackageSymbols(context.Context, PackageSymbolsArgs) (PackageSymbolsResult, error)
 
 	// ModifyTags: Add or remove struct tags on a given node.
-	ModifyTags(context.Context, ModifyTagsArgs, *protocol.InteractiveParams) error
-
-	// MoveType: Move a type declaration to a different package.
-	MoveType(context.Context, MoveTypeArgs) error
+	ModifyTags(context.Context, ModifyTagsArgs, *protocol.InteractiveParams) (Action, error)
 
 	// ImplementInterface: Add methods to a type to implement an interface.
-	ImplementInterface(context.Context, ImplementInterfaceArgs, *protocol.InteractiveParams) error
+	ImplementInterface(context.Context, ImplementInterfaceArgs, *protocol.InteractiveParams) (Action, error)
+
+	// MoveDeclaration: Move declarations to a different file.
+	MoveDeclaration(context.Context, MoveDeclarationArgs, *protocol.InteractiveParams) (Action, error)
+
+	// DragonSlayer: Slay the dragon
+	//
+	// Plays a tiny adventure game demonstrating interactive refactoring.
+	DragonSlayer(context.Context, DragonSlayerArgs, *protocol.InteractiveParams) (Action, error)
 }
 
 type RunTestsArgs struct {
@@ -482,7 +526,7 @@ type DebuggingArgs struct {
 	// If Addr specifies a port, only the daemon will be able to bind to that
 	// port, and each intermediate gopls instance will fail to start debugging.
 	// For this reason it is recommended not to specify a port (or equivalently,
-	// to specify ":0").
+	// to specify "localhost:0").
 	//
 	// If the server was already debugging this field has no effect, and the
 	// result will contain the previously configured debug URL(s).
@@ -881,6 +925,14 @@ type ImplementInterfaceArgs struct {
 	Interface string
 }
 
+// DragonSlayerArgs holds the arguments to the DragonSlayer command.
+type DragonSlayerArgs struct {
+	// Location is the location where the user invoked the code action.
+	// This location must be within the name of a package-level variable
+	// named dragonSlayer.
+	Location protocol.Location
+}
+
 // ModifyTagsArgs holds variables that determine how struct tags are modified.
 type ModifyTagsArgs struct {
 	// NOTE(hxjiang): the mofidication field is important, when resolving a
@@ -907,10 +959,106 @@ type LSPArgs struct {
 	Param  json.RawMessage `json:"param"`
 }
 
-// MoveTypeArgs specifies a "move type" refactoring to perform.
-type MoveTypeArgs struct {
-	// The location of the type to move.
-	Location protocol.Location
-	// TODO(mkalil): Determine format of the parameter that specifies where to
-	// move the type to.
+// MoveDeclarationArgs specifies a "move declaration" refactoring to perform.
+type MoveDeclarationArgs struct {
+	// The locations of the declarations to move, which must all be in the same
+	// package (specifically, the narrowest package containing all locations, if
+	// it exists). An empty range (a cursor) selects the package-level
+	// declaration enclosing it. A non-empty range selects each package-level
+	// declaration it overlaps, ignoring imports; but a range within a single
+	// declaration selects it only if the range covers the declaration or lies
+	// within its name, and selects nothing if it is within some other part of
+	// it, such as a struct field or a function body.
+	Locations []protocol.Location
+
+	// The destination file of the move. If set, the declarations are moved to
+	// this file; otherwise, the command asks the user for the destination
+	// through an interactive dialog.
+	Destination protocol.DocumentURI `json:",omitempty"`
+}
+
+// ResolveTargetParams are the arguments for the ResolveTarget command.
+type ResolveTargetParams struct {
+	// TextDocument identifies the document context (e.g. CWD file or -pos file).
+	TextDocument protocol.TextDocumentIdentifier `json:"textDocument"`
+
+	// Target is the literal name or regex pattern (enclosed in slashes).
+	Target string `json:"target"`
+
+	// PkgScope optionally overrides the package search scope (from -pkg).
+	PkgScope string `json:"pkgScope,omitempty"`
+
+	// Range optionally restricts the search to a specific span within the file.
+	//
+	// TODO(aputman): Implement support for this.
+	Range protocol.Range `json:"range,omitempty"`
+}
+
+// ResolveTargetResult is the result of the ResolveTarget command.
+type ResolveTargetResult struct {
+	Matches []TargetMatch `json:"matches"`
+}
+
+// TargetMatch is a single match returned by the ResolveTarget command.
+type TargetMatch struct {
+	// Package is the Go package path of the symbol.
+	Package string `json:"package,omitempty"`
+
+	// Name is the name of the symbol.
+	Name string `json:"name"`
+
+	// Location is LSP protocol location because gopls.resolve_target
+	// is an internal utility command to map the target symbol position to
+	// LSP protocol locations.
+	Location protocol.Location `json:"location"`
+}
+
+// InspectArgs are the arguments for the Inspect command.
+type InspectArgs struct {
+	// Location of the identifier to inspect. It may be the declaring
+	// identifier or a reference to it.
+	//
+	// TODO: non-identifier locations (literals, import paths, package
+	// clause, doc links) return partial results; define behavior.
+	Location protocol.Location `json:"location"`
+
+	// IncludeSource determines if various src code fields are returned.
+	IncludeSource bool `json:"includeSource"`
+
+	// Markdown determines whether the output `FullDocumentation` is in markdown.
+	Markdown bool `json:"markdown"`
+}
+
+// InspectResult is the result of the Inspect command.
+type InspectResult struct {
+	// Synopsis is a single sentence Synopsis of the symbol's documentation.
+	Synopsis string `json:"synopsis"`
+
+	// FullDocumentation is the symbol's full documentation.
+	FullDocumentation string `json:"fullDocumentation"`
+
+	// Signature is the symbol's Signature.
+	//
+	// This is typically the "code" used when `IncludeSource == false`.
+	Signature string `json:"signature"`
+
+	// Declaration contains a version of the declaration node for the target.
+	//
+	// Only set if `IncludeSource == true`, this contains the full code
+	// (without doc comments) for the definition of the target.
+	Declaration string `json:"declaration"`
+
+	// Methods is the list of descriptions of methods of a type,
+	// omitting any that are obvious from typeDecl.
+	// It is "" for a non-type.
+	//
+	// Requires `IncludeSource == true`
+	Methods string `json:"methods"`
+
+	// PromotedFields is the list of descriptions of accessible
+	// fields of a (struct) type that were promoted through an
+	// embedded field.
+	//
+	// Requires `IncludeSource == true`
+	PromotedFields string `json:"promotedFields"`
 }

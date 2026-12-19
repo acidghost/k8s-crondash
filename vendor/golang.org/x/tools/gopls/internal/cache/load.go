@@ -25,6 +25,7 @@ import (
 	"golang.org/x/tools/gopls/internal/util/bug"
 	"golang.org/x/tools/gopls/internal/util/immutable"
 	"golang.org/x/tools/gopls/internal/util/pathutil"
+	"golang.org/x/tools/internal/collection/set"
 	"golang.org/x/tools/internal/event"
 	"golang.org/x/tools/internal/packagesinternal"
 	"golang.org/x/tools/internal/typesinternal"
@@ -52,7 +53,7 @@ func (s *Snapshot) load(ctx context.Context, allowNetwork AllowNetwork, scopes .
 	eventName := fmt.Sprintf("go/packages.Load #%d", id) // unique name for logging
 
 	var query []string
-	var standalone bool // whether this is a load of a standalone file
+	var standalone bool // whether this is a load of a standalone Go file
 
 	// Keep track of module query -> module path so that we can later correlate query
 	// errors with errors.
@@ -76,15 +77,18 @@ func (s *Snapshot) load(ctx context.Context, allowNetwork AllowNetwork, scopes .
 				panic(fmt.Sprintf("internal error: load called with multiple scopes when a file scope is present (file: %s)", uri))
 			}
 			fh, err := s.ReadFile(ctx, uri)
-			if err != nil || fh == nil || s.FileKind(fh) != file.Go {
-				// Don't try to load a file that doesn't exist, or isn't a go file.
+			if err != nil {
+				continue // e.g. canceled
+			}
+			kind := s.FileKind(fh)
+			if !zeroConfigSupported(kind) {
 				continue
 			}
 			contents, err := fh.Content()
 			if err != nil {
-				continue
+				continue // file does not exist
 			}
-			if isStandaloneFile(contents, s.Options().StandaloneTags) {
+			if kind == file.Go && isStandaloneFile(contents, s.Options().StandaloneTags) {
 				standalone = true
 				query = append(query, uri.Path())
 			} else {
@@ -243,7 +247,7 @@ func (s *Snapshot) load(ctx context.Context, allowNetwork AllowNetwork, scopes .
 			continue
 		}
 		// Skip test main packages.
-		if isTestMain(pkg, s.view.folder.Env.GOCACHE) {
+		if isTestMain(pkg) {
 			continue
 		}
 		// Skip filtered packages. They may be added anyway if they're
@@ -270,14 +274,13 @@ func (s *Snapshot) load(ctx context.Context, allowNetwork AllowNetwork, scopes .
 	// Compute the minimal metadata updates (for Clone)
 	// required to preserve the above invariant.
 	var files []protocol.DocumentURI // files to preload
-	seenFiles := make(map[protocol.DocumentURI]bool)
+	seenFiles := make(set.Set[protocol.DocumentURI])
 	updates := make(map[PackageID]*metadata.Package)
 	for _, mp := range newMetadata {
 		if existing := s.meta.Packages[mp.ID]; existing == nil {
 			// Record any new files we should pre-load.
 			for _, uri := range mp.CompiledGoFiles {
-				if !seenFiles[uri] {
-					seenFiles[uri] = true
+				if seenFiles.Insert(uri) {
 					files = append(files, uri)
 				}
 			}
@@ -452,6 +455,13 @@ func buildMetadata(updates map[PackageID]*metadata.Package, loadDir string, stan
 		for _, filename := range src {
 			*dst = append(*dst, protocol.URIFromPath(filename))
 		}
+	}
+	// Copy SFiles to AsmFiles.
+	for _, filename := range pkg.OtherFiles {
+		if !strings.HasSuffix(filename, ".s") {
+			continue
+		}
+		mp.AsmFiles = append(mp.AsmFiles, protocol.URIFromPath(filename))
 	}
 	copyURIs(&mp.CompiledGoFiles, pkg.CompiledGoFiles)
 	copyURIs(&mp.GoFiles, pkg.GoFiles)
@@ -667,10 +677,10 @@ func isWorkspacePackageLocked(ctx context.Context, s *Snapshot, meta *metadata.G
 	//
 	// Workspace packages must contain at least one non-filtered file.
 	filterFunc := s.view.filterFunc()
-	uris := make(map[protocol.DocumentURI]unit) // filtered package URIs
+	uris := make(set.Set[protocol.DocumentURI]) // filtered package URIs
 	for _, uri := range slices.Concat(pkg.CompiledGoFiles, pkg.GoFiles) {
 		if !strings.Contains(string(uri), "/vendor/") && !filterFunc(uri) {
-			uris[uri] = struct{}{}
+			uris.Insert(uri)
 		}
 	}
 	if len(uris) == 0 {
@@ -718,8 +728,7 @@ func isWorkspacePackageLocked(ctx context.Context, s *Snapshot, meta *metadata.G
 				return false
 			}
 		}
-		_, ok := s.view.workspaceModFiles[modURI]
-		return ok
+		return s.view.workspaceModFiles.Contains(modURI)
 	}
 
 	return true // an ad-hoc package or GOPATH package
@@ -730,12 +739,12 @@ func isWorkspacePackageLocked(ctx context.Context, s *Snapshot, meta *metadata.G
 //
 // s.mu must be held while calling this function.
 func containsOpenFileLocked(s *Snapshot, mp *metadata.Package) bool {
-	uris := map[protocol.DocumentURI]struct{}{}
+	uris := make(set.Set[protocol.DocumentURI])
 	for _, uri := range mp.CompiledGoFiles {
-		uris[uri] = struct{}{}
+		uris.Insert(uri)
 	}
 	for _, uri := range mp.GoFiles {
-		uris[uri] = struct{}{}
+		uris.Insert(uri)
 	}
 
 	for uri := range uris {
@@ -801,21 +810,31 @@ checkURIs:
 	return true
 }
 
-func isTestMain(pkg *packages.Package, gocache string) bool {
+func isTestMain(pkg *packages.Package) bool {
 	// Test mains must have an import path that ends with ".test".
 	if !strings.HasSuffix(pkg.PkgPath, ".test") {
 		return false
 	}
-	// Test main packages are always named "main".
+	// Real package paths may also end in ".test", so keep checking the
+	// synthetic test main shape below.
 	if pkg.Name != "main" {
 		return false
 	}
-	// Test mains always have exactly one GoFile that is in the build cache.
-	if len(pkg.GoFiles) > 1 {
+	if len(pkg.GoFiles) == 0 {
 		return false
 	}
-	if !pathutil.InDir(gocache, pkg.GoFiles[0]) {
+	if pkg.Dir == "" {
 		return false
+	}
+	// A synthetic test main package has the Dir of the package under test,
+	// but its generated GoFiles live elsewhere. We avoid relying on the
+	// heuristic that test mains always have exactly one GoFile in GOCACHE,
+	// as that may not be the case for users of GOCACHEPROG, or for future
+	// implementations of go test.
+	for _, goFile := range pkg.GoFiles {
+		if pathutil.InDir(pkg.Dir, goFile) {
+			return false
+		}
 	}
 	return true
 }
