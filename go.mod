@@ -4,7 +4,7 @@ go 1.27.0
 
 require (
 	github.com/a-h/templ v0.3.1118
-	github.com/alecthomas/kong v1.16.1
+	github.com/alecthomas/kong v1.17.0
 	github.com/gofiber/fiber/v3 v3.7.0
 	k8s.io/api v0.37.4
 	k8s.io/apimachinery v0.37.4
