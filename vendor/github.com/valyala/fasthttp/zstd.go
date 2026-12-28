@@ -41,7 +41,8 @@ type limitedZstdReader struct {
 func acquireZstdReader(r io.Reader) (*zstd.Decoder, error) {
 	v := zstdDecoderPool.Get()
 	if v == nil {
-		return zstd.NewReader(r)
+		// The concurrent decoder can write stale block data on a sequence error.
+		return zstd.NewReader(r, zstd.WithDecoderConcurrency(1))
 	}
 	zr := v.(*zstd.Decoder) //nolint:forcetypeassert
 	if err := zr.Reset(r); err != nil {
@@ -51,6 +52,10 @@ func acquireZstdReader(r io.Reader) (*zstd.Decoder, error) {
 }
 
 func releaseZstdReader(zr *zstd.Decoder) {
+	if err := zr.Reset(nil); err != nil {
+		zr.Close()
+		return
+	}
 	zstdDecoderPool.Put(zr)
 }
 
@@ -103,7 +108,16 @@ func acquireStacklessZstdWriter(w io.Writer, compressLevel int) stackless.Writer
 	v := p.Get()
 	if v == nil {
 		return stackless.NewWriter(w, func(w io.Writer) stackless.Writer {
-			return acquireRealZstdWriter(w, compressLevel)
+			// The stackless writer drains and reuses its buffer after each call,
+			// so the encoder must not write to it asynchronously.
+			zw, err := zstd.NewWriter(w,
+				zstd.WithEncoderLevel(zstd.EncoderLevel(nLevel)),
+				zstd.WithEncoderConcurrency(1),
+			)
+			if err != nil {
+				panic(err)
+			}
+			return zw
 		})
 	}
 	sw := v.(stackless.Writer) //nolint:forcetypeassert
@@ -111,34 +125,12 @@ func acquireStacklessZstdWriter(w io.Writer, compressLevel int) stackless.Writer
 	return sw
 }
 
-func releaseStacklessZstdWriter(zf stackless.Writer, level int) {
-	zf.Close()
+func releaseStacklessZstdWriter(zf stackless.Writer, level int) error {
+	err := zf.Close()
 	nLevel := normalizeZstdCompressLevel(level)
 	p := stacklessZstdWriterPoolMap[nLevel]
 	p.Put(zf)
-}
-
-func acquireRealZstdWriter(w io.Writer, level int) *zstd.Encoder {
-	nLevel := normalizeZstdCompressLevel(level)
-	p := realZstdWriterPoolMap[nLevel]
-	v := p.Get()
-	if v == nil {
-		zw, err := zstd.NewWriter(w, zstd.WithEncoderLevel(zstd.EncoderLevel(nLevel)))
-		if err != nil {
-			panic(err)
-		}
-		return zw
-	}
-	zw := v.(*zstd.Encoder) //nolint:forcetypeassert
-	zw.Reset(w)
-	return zw
-}
-
-func releaseRealZstdWriter(zw *zstd.Encoder, level int) {
-	zw.Close()
-	nLevel := normalizeZstdCompressLevel(level)
-	p := realZstdWriterPoolMap[nLevel]
-	p.Put(zw)
+	return err
 }
 
 func AppendZstdBytesLevel(dst, src []byte, level int) []byte {
@@ -163,28 +155,42 @@ func WriteZstdLevel(w io.Writer, p []byte, level int) (int, error) {
 	default:
 		zw := acquireStacklessZstdWriter(w, level)
 		n, err := zw.Write(p)
-		releaseStacklessZstdWriter(zw, level)
+		if errc := releaseStacklessZstdWriter(zw, level); err == nil {
+			err = errc
+		}
 		return n, err
 	}
 }
 
 var (
 	stacklessWriteZstdOnce sync.Once
-	stacklessWriteZstdFunc func(ctx any) bool
+	stacklessWriteZstdFunc func(ctx any)
 )
 
 func stacklessWriteZstd(ctx any) {
 	stacklessWriteZstdOnce.Do(func() {
-		stacklessWriteZstdFunc = stackless.NewFunc(nonblockingWriteZstd)
+		stacklessWriteZstdFunc = stackless.NewBlockingFunc(nonblockingWriteZstd)
 	})
 	stacklessWriteZstdFunc(ctx)
 }
 
 func nonblockingWriteZstd(ctxv any) {
 	ctx := ctxv.(*compressCtx) //nolint:forcetypeassert
-	zw := acquireRealZstdWriter(ctx.w, ctx.level)
+	p := realZstdWriterPoolMap[ctx.level]
+	var zw *zstd.Encoder
+	if v := p.Get(); v != nil {
+		zw = v.(*zstd.Encoder) //nolint:forcetypeassert
+		zw.Reset(ctx.w)
+	} else {
+		var err error
+		zw, err = zstd.NewWriter(ctx.w, zstd.WithEncoderLevel(zstd.EncoderLevel(ctx.level)))
+		if err != nil {
+			panic(err)
+		}
+	}
 	zw.Write(ctx.p) //nolint:errcheck
-	releaseRealZstdWriter(zw, ctx.level)
+	zw.Close()
+	p.Put(zw)
 }
 
 // AppendZstdBytes appends zstd src to dst and returns the resulting dst.
@@ -277,8 +283,29 @@ func estimateUnzstdSize(p []byte) int {
 
 // AppendUnzstdBytes appends unzstd src to dst and returns the resulting dst.
 func AppendUnzstdBytes(dst, src []byte) ([]byte, error) {
+	return AppendUnzstdBytesWithLimit(dst, src, 0)
+}
+
+// AppendUnzstdBytesWithLimit is like AppendUnzstdBytes, but it stops with
+// ErrBodyTooLarge when src unzstds to more than maxBodySize bytes. The data
+// already in dst doesn't count towards the limit.
+//
+// The limit also caps the zstd decoder window, in steps of 8 MiB: the cap is
+// maxBodySize rounded up to a multiple of 8 MiB, and the 1 KiB minimum window
+// of the format is rounded up in the same way, so it is never below 8 MiB. The
+// zstd decoder has its own window limit of 512 MiB, which the cap doesn't
+// raise. With maxBodySize > 0, a valid frame that requires a window larger
+// than the cap or than 512 MiB returns ErrBodyTooLarge. Without a limit, a
+// frame that requires a window larger than 512 MiB returns the decoder's own
+// error, zstd.ErrWindowSizeExceeded or zstd.ErrDecoderSizeExceeded, which is
+// no ErrBodyTooLarge.
+//
+// The returned dst holds the data that was unzstded before an error.
+//
+// If maxBodySize <= 0, then no limit is applied.
+func AppendUnzstdBytesWithLimit(dst, src []byte, maxBodySize int) ([]byte, error) {
 	w := &byteSliceWriter{b: dst}
-	_, err := WriteUnzstd(w, src)
+	_, err := writeUnzstd(w, src, maxBodySize)
 	return w.b, err
 }
 

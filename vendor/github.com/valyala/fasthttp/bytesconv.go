@@ -390,13 +390,70 @@ func ParseUfloat(buf []byte) (float64, error) {
 	// We believe that the conservative approach is to call strconv.ParseFloat.
 	// https://github.com/valyala/fasthttp/pull/1865
 	res, err := strconv.ParseFloat(b2s(buf), 64)
-	if res < 0 {
+	if math.Signbit(res) {
 		return -1, errors.New("negative input is invalid")
 	}
 	if err != nil {
 		return -1, err
 	}
-	return res, err
+	// strconv.ParseFloat also accepts "nan" and "inf", which are not
+	// unsigned floats a caller can use.
+	if math.IsNaN(res) || math.IsInf(res, 0) {
+		return -1, errors.New("NaN or infinity is invalid")
+	}
+	return res, nil
+}
+
+var errInvalidQvalue = errors.New("invalid qvalue: expecting 0 or 1 with at most three digits after the point")
+
+// ParseQvalue parses an HTTP quality value (the weight in a "q=0.8" parameter)
+// from buf.
+//
+// It accepts only the qvalue grammar of RFC 9110 section 12.4.2:
+//
+//	qvalue = ( "0" [ "." 0*3DIGIT ] ) / ( "1" [ "." 0*3("0") ] )
+//
+// so the result is always in the range [0, 1]. Unlike ParseUfloat it rejects
+// values such as "1.5", "0.1234", "+0.5", "1_000" or "1e-1". On error it
+// returns -1.
+//
+// As a compatibility exception to the grammar, a leading point followed by one
+// to three digits (for example ".2") is accepted and read as 0.2, because some
+// clients send it: OpenJDK 8 sends "*/*; q=.2" in its default Accept header.
+func ParseQvalue(buf []byte) (float64, error) {
+	if len(buf) > 1 && buf[0] == '.' {
+		// ".d", ".dd" or ".ddd" is read as "0.d", "0.dd" or "0.ddd".
+		if len(buf) > 4 {
+			return -1, errInvalidQvalue
+		}
+		return parseQvalueFraction(buf[1:], 0)
+	}
+	if len(buf) == 0 || len(buf) > 5 || (buf[0] != '0' && buf[0] != '1') {
+		return -1, errInvalidQvalue
+	}
+	whole := int(buf[0] - '0')
+	if len(buf) == 1 {
+		return float64(whole), nil
+	}
+	if buf[1] != '.' {
+		return -1, errInvalidQvalue
+	}
+	return parseQvalueFraction(buf[2:], whole)
+}
+
+// parseQvalueFraction returns whole plus the digits in frac read as a decimal
+// fraction of at most three digits. A whole part of 1 allows only zeros.
+func parseQvalueFraction(frac []byte, whole int) (float64, error) {
+	val, scale := 0, 1000
+	for _, c := range frac {
+		scale /= 10
+		d := int(c) - '0'
+		if d < 0 || d > 9 || (whole == 1 && d != 0) {
+			return -1, errInvalidQvalue
+		}
+		val += d * scale
+	}
+	return float64(whole) + float64(val)/1000, nil
 }
 
 var (
@@ -405,7 +462,30 @@ var (
 )
 
 func readHexInt(r *bufio.Reader) (int, error) {
-	var k, i, n int
+	// Parse the buffered bytes first, so a number that ends inside them
+	// needs no ReadByte call per digit. The result, the error and the
+	// consumed bytes are the same as in the loop below.
+	b, _ := r.Peek(r.Buffered())
+	var n int
+	for i, c := range b {
+		k := int(hex2intTable[c])
+		if k == 16 {
+			if i == 0 {
+				_, _ = r.Discard(1)
+				return -1, errEmptyHexNum
+			}
+			_, _ = r.Discard(i)
+			return n, nil
+		}
+		if i >= maxHexIntChars {
+			_, _ = r.Discard(i + 1)
+			return -1, errTooLargeHexNum
+		}
+		n = (n << 4) | k
+	}
+
+	var k, i int
+	n = 0
 	for {
 		c, err := r.ReadByte()
 		if err != nil {

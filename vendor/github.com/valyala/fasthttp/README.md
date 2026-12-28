@@ -652,11 +652,45 @@ This is an **unsafe** way, the result string and `[]byte` buffer share the same 
   - Compare [net/http Request.Body reading](https://pkg.go.dev/net/http#Request)
     to [fasthttp request body reading](https://pkg.go.dev/github.com/valyala/fasthttp#RequestCtx.PostBody).
 
-- _Why fasthttp doesn't support HTTP/2.0 and WebSockets?_
+- _Does fasthttp support HTTP/2.0 and WebSockets?_
 
-  [HTTP/2.0 support](https://github.com/fasthttp/http2) is in progress. [WebSockets](https://github.com/fasthttp/websockets) has been done already.
+  [HTTP/2.0 support](https://github.com/fasthttp/http2) is in progress. WebSockets are provided by the
+  [websocket](https://pkg.go.dev/github.com/valyala/fasthttp/websocket) package in this repository.
   Third parties also may use [RequestCtx.Hijack](https://pkg.go.dev/github.com/valyala/fasthttp#RequestCtx.Hijack)
   for implementing these goodies.
+
+- _Does fasthttp support the PROXY protocol?_
+
+  Not by itself. Behind a load balancer that sends a
+  [PROXY protocol](https://www.haproxy.org/download/3.4/doc/proxy-protocol.txt)
+  header, such as HAProxy or AWS NLB, wrap the listener with
+  [go-proxyproto](https://github.com/pires/go-proxyproto) and pass it to the
+  server. The header comes ahead of the TLS handshake, so with TLS the wrapped
+  listener goes to `ServeTLS`:
+
+  ```go
+  ln, err := net.Listen("tcp", ":443")
+  if err != nil {
+  	return err
+  }
+  defer ln.Close()
+
+  proxyListener := &proxyproto.Listener{Listener: ln}
+  s := &fasthttp.Server{Handler: handler}
+  return s.ServeTLS(proxyListener, "cert.pem", "key.pem")
+  ```
+
+  [RequestCtx.RemoteAddr](https://pkg.go.dev/github.com/valyala/fasthttp#RequestCtx.RemoteAddr)
+  then returns the client's address from the header, and `MaxConnsPerIP`
+  counts connections by it. Keep in mind:
+
+  - With `MaxConnsPerIP` enabled the accept loop asks every connection for its
+    address, which is when go-proxyproto reads the header. A connection that
+    is slow to send its header holds up the accept loop meanwhile, for up to
+    the listener's `ReadHeaderTimeout`.
+  - Every peer that can reach the listener is taken at its word. Make sure
+    only the proxy can, or limit who is believed with the listener's
+    `ConnPolicy`.
 
 - _Are there known net/http advantages comparing to fasthttp?_
 

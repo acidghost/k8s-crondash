@@ -4,6 +4,7 @@ package fasthttpadaptor
 
 import (
 	"bufio"
+	"context"
 	"fmt"
 	"io"
 	"net"
@@ -33,6 +34,8 @@ import (
 //   - Request bodies are fully buffered via ctx.PostBody() before invoking the
 //     adapted handler, even when StreamRequestBody is enabled. As a result,
 //     http.ResponseController.SetReadDeadline cannot control upload read timeouts.
+//   - Hijack after Flush returns http.ErrNotSupported because the server
+//     has already taken over the response stream.
 //
 // So it is advisable using this function only for quick net/http -> fasthttp
 // switching. Then manually convert net/http handlers to fasthttp handlers
@@ -56,6 +59,16 @@ func NewFastHTTPHandlerFunc(h http.HandlerFunc) fasthttp.RequestHandler {
 //   - Request bodies are fully buffered via ctx.PostBody() before invoking the
 //     adapted handler, even when StreamRequestBody is enabled. As a result,
 //     http.ResponseController.SetReadDeadline cannot control upload read timeouts.
+//   - Hijack after Flush returns http.ErrNotSupported because the server
+//     has already taken over the response stream.
+//
+// The request's Context wraps the RequestCtx rather than being it: a type
+// assertion to *fasthttp.RequestCtx fails, while Value reads the user values
+// set on the RequestCtx, and the RequestCtx itself under RequestCtxKey until
+// Hijack. Deadline, Done and Err are the RequestCtx's.
+// After Hijack, the adapted handler keeps the request's current context values.
+// Ownership of values implementing io.Closer moves to ServeHTTP. They are
+// removed from the fasthttp request and closed when ServeHTTP returns.
 //
 // So it is advisable using this function only for quick net/http -> fasthttp
 // switching. Then manually convert net/http handlers to fasthttp handlers
@@ -72,11 +85,17 @@ func NewFastHTTPHandler(h http.Handler) fasthttp.RequestHandler {
 		w := acquireWriter(ctx)
 		// Serve the net/http handler concurrently so we can react to Flush/Hijack.
 		go func() {
+			req := r.WithContext(&w.requestContext)
 			defer func() {
+				// Like net/http, remove temporary uploads when ServeHTTP returns.
+				if req.MultipartForm != nil {
+					_ = req.MultipartForm.RemoveAll()
+				}
 				if rec := recover(); rec != nil {
-					// ErrAbortHandler is net/http's quiet give-up.
+					// An invalid upstream status can reach WriteHeader via ReverseProxy.
 					mode := modePanicked
-					if rec == http.ErrAbortHandler {
+					_, invalidStatus := rec.(invalidStatusCode)
+					if rec == http.ErrAbortHandler || invalidStatus {
 						mode = modeAborted
 					}
 					if w.pw != nil {
@@ -85,7 +104,7 @@ func NewFastHTTPHandler(h http.Handler) fasthttp.RequestHandler {
 						// cuts the connection.
 						w.stream.fail(ctx, rec)
 						_ = w.pw.CloseWithError(io.ErrUnexpectedEOF)
-					} else if mode == modePanicked {
+					} else if rec != http.ErrAbortHandler {
 						ctx.Logger().Printf("panic in net/http handler: %v", rec)
 					}
 
@@ -102,9 +121,12 @@ func NewFastHTTPHandler(h http.Handler) fasthttp.RequestHandler {
 				}
 
 				_ = w.Close()
+				if values := w.requestContext.detached; values != nil {
+					values.ResetUserValues()
+				}
 			}()
 
-			h.ServeHTTP(w, r.WithContext(ctx))
+			h.ServeHTTP(w, req)
 		}()
 
 		// Decide mode by first event.
@@ -112,7 +134,6 @@ func NewFastHTTPHandler(h http.Handler) fasthttp.RequestHandler {
 		case modeDone:
 			// Buffered, no Flush() nor Hijack().
 			ctx.SetStatusCode(w.status())
-			haveContentType := false
 			// The framing is the one committed with the header, or the final
 			// header map's when the handler never committed one.
 			f := w.frame
@@ -121,9 +142,13 @@ func NewFastHTTPHandler(h http.Handler) fasthttp.RequestHandler {
 			}
 			carry := carriesTrailers(ctx, f)
 			announced := f.announce(ctx, carry)
+			haveContentType := f.suppressContentType(ctx)
 			for k, vv := range w.Header() {
 				if k == fasthttp.HeaderContentType {
-					haveContentType = true
+					if f.noType {
+						continue
+					}
+					haveContentType = !noContentType(vv)
 				}
 				if isTrailerField(k, announced) {
 					continue
@@ -138,8 +163,11 @@ func NewFastHTTPHandler(h http.Handler) fasthttp.RequestHandler {
 				// From net/http.ResponseWriter.Write:
 				// If the Header does not contain a Content-Type line, Write adds a Content-Type set
 				// to the result of passing the initial 512 bytes of written data to DetectContentType.
+				// An encoded body is not sniffed there, and gets no Content-Type.
 				l := min(len(w.responseBody), 512)
-				if l > 0 {
+				if f.encoded {
+					ctx.Response.Header.SetNoDefaultContentType(true)
+				} else if l > 0 {
 					ctx.Response.Header.Set(fasthttp.HeaderContentType, http.DetectContentType(w.responseBody[:l]))
 				}
 			}
@@ -165,20 +193,23 @@ func NewFastHTTPHandler(h http.Handler) fasthttp.RequestHandler {
 			// Streaming: send the headers now and hand the body to SetBodyStream.
 			ctx.SetStatusCode(w.status())
 
-			haveContentType := false
 			f := w.frame
 			if !w.committed {
 				f = frameOf(w.Header())
 			}
 			carry := carriesTrailers(ctx, f)
 			announced := f.announce(ctx, carry)
+			haveContentType := f.suppressContentType(ctx)
 			for k, vv := range w.Header() {
 				// No Content-Length when streaming.
 				if k == fasthttp.HeaderContentLength {
 					continue
 				}
 				if k == fasthttp.HeaderContentType {
-					haveContentType = true
+					if f.noType {
+						continue
+					}
+					haveContentType = !noContentType(vv)
 				}
 				if isTrailerField(k, announced) {
 					continue
@@ -189,7 +220,9 @@ func NewFastHTTPHandler(h http.Handler) fasthttp.RequestHandler {
 			}
 			if !haveContentType {
 				w.mu.Lock()
-				if len(w.responseBody) > 0 {
+				if f.encoded {
+					ctx.Response.Header.SetNoDefaultContentType(true)
+				} else if len(w.responseBody) > 0 {
 					l := min(len(w.responseBody), 512)
 					ctx.Response.Header.Set(fasthttp.HeaderContentType, http.DetectContentType(w.responseBody[:l]))
 				}
@@ -223,6 +256,12 @@ func NewFastHTTPHandler(h http.Handler) fasthttp.RequestHandler {
 			panic("net/http handler panicked")
 		}
 	}
+}
+
+// noContentType reports whether a Content-Type entry of the handler's header
+// map is nil or empty.
+func noContentType(vv []string) bool {
+	return len(vv) == 0 || vv[0] == ""
 }
 
 // streamBody feeds a flushed response, or a buffered one that carries
@@ -323,12 +362,63 @@ const (
 	modeAborted
 )
 
+// RequestCtxKey is a context key. It can be used in net/http handlers adapted
+// by NewFastHTTPHandler with Context.Value to access the *fasthttp.RequestCtx
+// the request is served on, until the request is hijacked. The server may
+// reuse the RequestCtx from then on, so Value returns nil instead.
+var RequestCtxKey = &contextKey{"fasthttp-request-ctx"}
+
+// contextKey is a value for use with context.WithValue. It's used as
+// a pointer so it fits in an interface{} without allocation.
+type contextKey struct {
+	name string
+}
+
+func (k *contextKey) String() string { return "fasthttpadaptor context value " + k.name }
+
+// Keep contexts derived before Hijack pointing at the same set of values.
+type handlerContext struct {
+	context.Context //nolint:containedctx // Delegate deadlines and cancellation while overriding Value.
+
+	mu       sync.RWMutex
+	detached *fasthttp.RequestCtx
+}
+
+func (c *handlerContext) Value(key any) any {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if c.detached != nil {
+		return c.detached.Value(key)
+	}
+	if key == RequestCtxKey {
+		// The RequestCtx the writer was acquired with.
+		return c.Context
+	}
+	return c.Context.Value(key)
+}
+
+func (c *handlerContext) detach(ctx *fasthttp.RequestCtx) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	values := new(fasthttp.RequestCtx)
+	ctx.VisitUserValuesAll(values.SetUserValue)
+	// Remove from the original only after visiting it: removal reorders entries.
+	values.VisitUserValuesAll(func(key, value any) {
+		if _, ok := value.(io.Closer); ok {
+			ctx.RemoveUserValue(key)
+		}
+	})
+	c.detached = values
+}
+
 // Writer implements http.ResponseWriter + http.Flusher + http.Hijacker +
 // SetReadDeadline/SetWriteDeadline (for http.ResponseController) for the adaptor.
 type writer struct {
-	ctx        *fasthttp.RequestCtx
-	h          http.Header
-	statusCode atomic.Int64
+	requestContext handlerContext
+	ctx            *fasthttp.RequestCtx
+	h              http.Header
+	statusCode     atomic.Int64
 
 	mu           sync.Mutex
 	responseBody []byte
@@ -355,10 +445,11 @@ type writer struct {
 
 func acquireWriter(ctx *fasthttp.RequestCtx) *writer {
 	return &writer{
-		ctx:         ctx,
-		h:           make(http.Header),
-		modeCh:      make(chan int, 1),
-		streamReady: make(chan struct{}),
+		requestContext: handlerContext{Context: ctx},
+		ctx:            ctx,
+		h:              make(http.Header),
+		modeCh:         make(chan int, 1),
+		streamReady:    make(chan struct{}),
 	}
 }
 
@@ -366,21 +457,28 @@ func releaseWriter(w *writer) {
 	_ = w.Close()
 	w.mu.Lock()
 	w.ctx = nil
-	w.mu.Unlock()
+	w.responseBody = nil
 	if w.bufPool != nil {
 		bufferPool.Put(w.bufPool)
 		w.bufPool = nil
 	}
+	w.mu.Unlock()
 }
 
 func (w *writer) Header() http.Header {
 	return w.h
 }
 
+type invalidStatusCode int
+
+func (code invalidStatusCode) Error() string {
+	return fmt.Sprintf("invalid WriteHeader code %d", int(code))
+}
+
 func (w *writer) WriteHeader(code int) {
 	// Allow the same codes as net/http.
 	if code < 100 || code > 999 {
-		panic(fmt.Sprintf("invalid WriteHeader code %v", code))
+		panic(invalidStatusCode(code))
 	}
 	// As in net/http, a 1xx other than 101 is interim and doesn't set the
 	// final status. It isn't sent, which RFC 9110 section 15.2 allows.
@@ -402,11 +500,18 @@ func (w *writer) commit() {
 func (w *writer) Write(p []byte) (int, error) {
 	select {
 	case <-w.streamReady:
+		if w.hijacked.Load() {
+			return len(p), nil
+		}
 		return w.pw.Write(p)
 	default:
 	}
 
 	w.mu.Lock()
+	if w.hijacked.Load() {
+		w.mu.Unlock()
+		return len(p), nil
+	}
 	select {
 	case <-w.streamReady:
 		w.mu.Unlock()
@@ -454,6 +559,11 @@ func (c *wrappedConn) Close() (err error) {
 }
 
 func (w *writer) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	// After Flush the server may already be writing the response or
+	// recycling the RequestCtx. Leave the stream and the context alone.
+	if w.pw != nil {
+		return nil, nil, http.ErrNotSupported
+	}
 	if !w.hijacked.CompareAndSwap(false, true) {
 		return nil, nil, http.ErrHijacked
 	}
@@ -478,6 +588,7 @@ func (w *writer) Hijack() (net.Conn, *bufio.ReadWriter, error) {
 		}
 	}
 
+	w.requestContext.detach(w.ctx)
 	select {
 	case w.modeCh <- modeHijacked:
 	default:
@@ -537,12 +648,20 @@ const bufferBeforeChunkingSize = 2048
 // Transfer-Encoding, which carry no trailers; chunked is any other
 // Transfer-Encoding, which overrides a Content-Length, or a Content-Length
 // that is no length, which net/http chunks around; prefix is a TrailerPrefix
-// field; trailer is the announcement and values what the announced names
-// held then.
+// field; encoded is a Content-Encoding, which keeps the body from being
+// sniffed for a Content-Type; trailer is the announcement and values what
+// the announced names held then.
+//
+// noType is a Content-Type set to nil or to an empty value, which is how
+// net/http handlers turn the header off (see http.ResponseWriter.Header and
+// http.ServeContent): no type is sniffed and none is sent. net/http sends an
+// explicitly empty value as one empty Content-Type field; fasthttp cannot
+// write an empty Content-Type, so the adaptor sends none for it too.
 type framing struct {
-	fixed, chunked, prefix bool
-	trailer                []string
-	values                 map[string][]string
+	fixed, chunked, prefix, encoded bool
+	noType                          bool
+	trailer                         []string
+	values                          map[string][]string
 }
 
 func frameOf(h http.Header) framing {
@@ -551,7 +670,11 @@ func frameOf(h http.Header) framing {
 		fixed:   te == "identity",
 		chunked: te != "" && te != "identity",
 		prefix:  hasTrailerPrefix(h),
+		encoded: h.Get(fasthttp.HeaderContentEncoding) != "",
 		trailer: slices.Clone(h[fasthttp.HeaderTrailer]),
+	}
+	if vv, ok := h[fasthttp.HeaderContentType]; ok {
+		f.noType = noContentType(vv)
 	}
 	if _, ok := h[fasthttp.HeaderContentLength]; ok && !f.fixed && !f.chunked {
 		if n, err := strconv.ParseInt(h.Get(fasthttp.HeaderContentLength), 10, 64); err == nil && n >= 0 {
@@ -572,6 +695,17 @@ func frameOf(h http.Header) framing {
 		}
 	}
 	return f
+}
+
+// suppressContentType keeps the sniffed and fasthttp's default Content-Type
+// off a response whose handler turned the header off before committing it,
+// and reports whether it did. Turning it off later is too late, as in
+// net/http: the entry is skipped and the body is sniffed.
+func (f framing) suppressContentType(ctx *fasthttp.RequestCtx) bool {
+	if f.noType {
+		ctx.Response.Header.SetNoDefaultContentType(true)
+	}
+	return f.noType
 }
 
 // hasTrailerPrefix reports whether h carries a TrailerPrefix field.
@@ -672,7 +806,11 @@ func (w *writer) SetReadDeadline(deadline time.Time) error {
 	if w.ctx == nil {
 		return fasthttp.ErrNilConnection
 	}
-	return w.ctx.SetReadDeadline(deadline)
+	err := w.ctx.SetReadDeadline(deadline)
+	if err == fasthttp.ErrNilConnection {
+		return http.ErrNotSupported
+	}
+	return err
 }
 
 // SetWriteDeadline sets the write deadline on the underlying connection.
@@ -683,5 +821,9 @@ func (w *writer) SetWriteDeadline(deadline time.Time) error {
 	if w.ctx == nil {
 		return fasthttp.ErrNilConnection
 	}
-	return w.ctx.SetWriteDeadline(deadline)
+	err := w.ctx.SetWriteDeadline(deadline)
+	if err == fasthttp.ErrNilConnection {
+		return http.ErrNotSupported
+	}
+	return err
 }
