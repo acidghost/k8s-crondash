@@ -88,11 +88,12 @@ func acquireStacklessGzipWriter(w io.Writer, level int) stackless.Writer {
 	return sw
 }
 
-func releaseStacklessGzipWriter(sw stackless.Writer, level int) {
-	sw.Close()
+func releaseStacklessGzipWriter(sw stackless.Writer, level int) error {
+	err := sw.Close()
 	nLevel := normalizeCompressLevel(level)
 	p := stacklessGzipWriterPoolMap[nLevel]
 	p.Put(sw)
+	return err
 }
 
 func acquireRealGzipWriter(w io.Writer, level int) *gzip.Writer {
@@ -172,19 +173,21 @@ func WriteGzipLevel(w io.Writer, p []byte, level int) (int, error) {
 	default:
 		zw := acquireStacklessGzipWriter(w, level)
 		n, err := zw.Write(p)
-		releaseStacklessGzipWriter(zw, level)
+		if errc := releaseStacklessGzipWriter(zw, level); err == nil {
+			err = errc
+		}
 		return n, err
 	}
 }
 
 var (
 	stacklessWriteGzipOnce sync.Once
-	stacklessWriteGzipFunc func(ctx any) bool
+	stacklessWriteGzipFunc func(ctx any)
 )
 
 func stacklessWriteGzip(ctx any) {
 	stacklessWriteGzipOnce.Do(func() {
-		stacklessWriteGzipFunc = stackless.NewFunc(nonblockingWriteGzip)
+		stacklessWriteGzipFunc = stackless.NewBlockingFunc(nonblockingWriteGzip)
 	})
 	stacklessWriteGzipFunc(ctx)
 }
@@ -232,8 +235,20 @@ func writeGunzip(w io.Writer, p []byte, maxBodySize int) (int, error) {
 
 // AppendGunzipBytes appends gunzipped src to dst and returns the resulting dst.
 func AppendGunzipBytes(dst, src []byte) ([]byte, error) {
+	return AppendGunzipBytesWithLimit(dst, src, 0)
+}
+
+// AppendGunzipBytesWithLimit is like AppendGunzipBytes, but it stops with
+// ErrBodyTooLarge when src gunzips to more than maxBodySize bytes. The data
+// already in dst doesn't count towards the limit.
+//
+// The returned dst holds the data that was gunzipped before an error, which is
+// at most maxBodySize+1 bytes if the error is ErrBodyTooLarge.
+//
+// If maxBodySize <= 0, then no limit is applied.
+func AppendGunzipBytesWithLimit(dst, src []byte, maxBodySize int) ([]byte, error) {
 	w := &byteSliceWriter{b: dst}
-	_, err := WriteGunzip(w, src)
+	_, err := writeGunzip(w, src, maxBodySize)
 	return w.b, err
 }
 
@@ -279,19 +294,21 @@ func WriteDeflateLevel(w io.Writer, p []byte, level int) (int, error) {
 	default:
 		zw := acquireStacklessDeflateWriter(w, level)
 		n, err := zw.Write(p)
-		releaseStacklessDeflateWriter(zw, level)
+		if errc := releaseStacklessDeflateWriter(zw, level); err == nil {
+			err = errc
+		}
 		return n, err
 	}
 }
 
 var (
 	stacklessWriteDeflateOnce sync.Once
-	stacklessWriteDeflateFunc func(ctx any) bool
+	stacklessWriteDeflateFunc func(ctx any)
 )
 
 func stacklessWriteDeflate(ctx any) {
 	stacklessWriteDeflateOnce.Do(func() {
-		stacklessWriteDeflateFunc = stackless.NewFunc(nonblockingWriteDeflate)
+		stacklessWriteDeflateFunc = stackless.NewBlockingFunc(nonblockingWriteDeflate)
 	})
 	stacklessWriteDeflateFunc(ctx)
 }
@@ -345,8 +362,20 @@ func writeInflate(w io.Writer, p []byte, maxBodySize int) (int, error) {
 
 // AppendInflateBytes appends inflated src to dst and returns the resulting dst.
 func AppendInflateBytes(dst, src []byte) ([]byte, error) {
+	return AppendInflateBytesWithLimit(dst, src, 0)
+}
+
+// AppendInflateBytesWithLimit is like AppendInflateBytes, but it stops with
+// ErrBodyTooLarge when src inflates to more than maxBodySize bytes. The data
+// already in dst doesn't count towards the limit.
+//
+// The returned dst holds the data that was inflated before an error, which is
+// at most maxBodySize+1 bytes if the error is ErrBodyTooLarge.
+//
+// If maxBodySize <= 0, then no limit is applied.
+func AppendInflateBytesWithLimit(dst, src []byte, maxBodySize int) ([]byte, error) {
 	w := &byteSliceWriter{b: dst}
-	_, err := WriteInflate(w, src)
+	_, err := writeInflate(w, src, maxBodySize)
 	return w.b, err
 }
 
@@ -400,11 +429,12 @@ func acquireStacklessDeflateWriter(w io.Writer, level int) stackless.Writer {
 	return sw
 }
 
-func releaseStacklessDeflateWriter(sw stackless.Writer, level int) {
-	sw.Close()
+func releaseStacklessDeflateWriter(sw stackless.Writer, level int) error {
+	err := sw.Close()
 	nLevel := normalizeCompressLevel(level)
 	p := stacklessDeflateWriterPoolMap[nLevel]
 	p.Put(sw)
+	return err
 }
 
 func acquireRealDeflateWriter(w io.Writer, level int) *zlib.Writer {
@@ -465,7 +495,7 @@ func isFileCompressible(f fs.File, minCompressRatio float64) bool {
 		N: 4096,
 	}
 	_, err := copyZeroAlloc(zw, lr)
-	releaseStacklessGzipWriter(zw, CompressDefaultCompression)
+	_ = releaseStacklessGzipWriter(zw, CompressDefaultCompression)
 	seeker, ok := f.(io.Seeker)
 	if !ok {
 		return false

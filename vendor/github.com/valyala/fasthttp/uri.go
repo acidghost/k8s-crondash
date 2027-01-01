@@ -58,6 +58,18 @@ type URI struct {
 	password        []byte
 	parsedQueryArgs bool
 
+	// parseErr is set while the uri is unusable because parsing it failed.
+	// It is copied with the uri, so that a Request returns it for a copy too.
+	parseErr error
+	// hostFailed is set when the host alone made parsing fail. The rest of
+	// the uri is parsed then, so replacing the host makes the uri usable.
+	hostFailed bool
+
+	// Preserve an explicit empty query through parsing and updates. An empty
+	// fragment in a redirect prevents inheritance of the original fragment.
+	forceQuery bool
+	forceHash  bool
+
 	// parseHost memo: identical authority bytes parse to identical output.
 	// Survives Reset so keep-alive requests skip the host validation. Only
 	// authorities that could be real are kept, so a huge Host is not retained.
@@ -90,6 +102,10 @@ func (u *URI) CopyTo(dst *URI) {
 
 	u.queryArgs.CopyTo(&dst.queryArgs)
 	dst.parsedQueryArgs = u.parsedQueryArgs
+	dst.parseErr = u.parseErr
+	dst.hostFailed = u.hostFailed
+	dst.forceQuery = u.forceQuery
+	dst.forceHash = u.forceHash
 	dst.DisablePathNormalizing = u.DisablePathNormalizing
 
 	// fullURI and requestURI shouldn't be copied, since they are created
@@ -105,11 +121,13 @@ func (u *URI) Hash() []byte {
 
 // SetHash sets URI hash.
 func (u *URI) SetHash(hash string) {
+	u.forceHash = false
 	u.hash = append(u.hash[:0], hash...)
 }
 
 // SetHashBytes sets URI hash.
 func (u *URI) SetHashBytes(hash []byte) {
+	u.forceHash = false
 	u.hash = append(u.hash[:0], hash...)
 }
 
@@ -161,19 +179,21 @@ func (u *URI) QueryString() []byte {
 
 // SetQueryString sets URI query string.
 func (u *URI) SetQueryString(queryString string) {
+	u.forceQuery = false
 	u.queryString = append(u.queryString[:0], queryString...)
 	u.parsedQueryArgs = false
 }
 
 // SetQueryStringBytes sets URI query string.
 func (u *URI) SetQueryStringBytes(queryString []byte) {
+	u.forceQuery = false
 	u.queryString = append(u.queryString[:0], queryString...)
 	u.parsedQueryArgs = false
 }
 
 // Path returns URI path, i.e. /foo/bar of http://aaa.com/foo/bar?baz=123#qwe .
 //
-// The returned path is always urldecoded and normalized,
+// The returned path starts with a slash and is always urldecoded and normalized,
 // i.e. '//f%20obar/baz/../zzz' becomes '/f obar/zzz'.
 //
 // The returned bytes are valid until the next URI method call.
@@ -250,6 +270,10 @@ func (u *URI) Reset() {
 	u.host = u.host[:0]
 	u.queryArgs.Reset()
 	u.parsedQueryArgs = false
+	u.parseErr = nil
+	u.hostFailed = false
+	u.forceQuery = false
+	u.forceHash = false
 	u.DisablePathNormalizing = false
 
 	// There is no need in u.fullURI = u.fullURI[:0], since full uri
@@ -272,12 +296,22 @@ func (u *URI) Host() []byte {
 func (u *URI) SetHost(host string) {
 	u.host = append(u.host[:0], host...)
 	lowercaseBytes(u.host)
+	u.hostReplaced()
 }
 
 // SetHostBytes sets host for the uri.
 func (u *URI) SetHostBytes(host []byte) {
 	u.host = append(u.host[:0], host...)
 	lowercaseBytes(u.host)
+	u.hostReplaced()
+}
+
+// hostReplaced makes the uri usable again if the host alone made parsing fail.
+func (u *URI) hostReplaced() {
+	if u.hostFailed {
+		u.hostFailed = false
+		u.parseErr = nil
+	}
 }
 
 // maxMemoizedHostLen bounds the authority memo; a real authority is far
@@ -291,9 +325,11 @@ var ErrorInvalidURI = errors.New("fasthttp: invalid uri")
 // host may be nil. In this case uri must contain fully qualified uri,
 // i.e. with scheme and host. http is assumed if scheme is omitted.
 //
-// uri may contain e.g. RequestURI without scheme and host if host is non-empty.
+// If host is non-empty, a uri starting with "/" is an origin-form request
+// target and uses the supplied host.
 func (u *URI) Parse(host, uri []byte) error {
-	return u.parse(host, uri, false)
+	u.parseErr = u.parse(host, uri, false)
+	return u.parseErr
 }
 
 func (u *URI) parse(host, uri []byte, isTLS bool) error {
@@ -315,9 +351,7 @@ func (u *URI) parse(host, uri []byte, isTLS bool) error {
 		return ErrorInvalidURI
 	}
 
-	// A target with a single leading slash is origin-form whatever it
-	// contains; splitHostURI would hand it back unchanged.
-	originForm := len(uri) > 1 && uri[0] == '/' && uri[1] != '/'
+	originForm := len(uri) > 0 && uri[0] == '/'
 	if len(host) == 0 || (!originForm && bytes.Contains(uri, strColonSlashSlash)) {
 		scheme, newHost, newURI := splitHostURI(host, uri)
 		if len(scheme) > 0 && !isValidScheme(scheme) {
@@ -350,6 +384,7 @@ func (u *URI) parse(host, uri []byte, isTLS bool) error {
 		}
 	}
 
+	var hostErr error
 	if len(host) != 0 && bytes.Equal(host, u.hostRaw) {
 		u.host = append(u.host[:0], u.hostParsed...)
 	} else {
@@ -363,14 +398,18 @@ func (u *URI) parse(host, uri []byte, isTLS bool) error {
 		u.host = append(u.host, host...)
 		parsedHost, err := parseHost(u.host)
 		if err != nil {
+			// The path and the query are still parsed, so that nothing of
+			// the uri is lost when the caller replaces the host.
 			u.hostRaw = u.hostRaw[:0]
-			return err
-		}
-		u.host = parsedHost
-		lowercaseBytes(u.host)
-		u.hostParsed = u.hostParsed[:0]
-		if memo {
-			u.hostParsed = append(u.hostParsed, u.host...)
+			u.hostFailed = true
+			hostErr = err
+		} else {
+			u.host = parsedHost
+			lowercaseBytes(u.host)
+			u.hostParsed = u.hostParsed[:0]
+			if memo {
+				u.hostParsed = append(u.hostParsed, u.host...)
+			}
 		}
 	}
 
@@ -385,7 +424,7 @@ func (u *URI) parse(host, uri []byte, isTLS bool) error {
 	if queryIndex < 0 && fragmentIndex < 0 {
 		u.pathOriginal = append(u.pathOriginal, b...)
 		u.path = normalizePath(u.path, u.pathOriginal)
-		return nil
+		return hostErr
 	}
 
 	if queryIndex >= 0 {
@@ -398,8 +437,10 @@ func (u *URI) parse(host, uri []byte, isTLS bool) error {
 		} else {
 			u.queryString = append(u.queryString, b[queryIndex+1:fragmentIndex]...)
 			u.hash = append(u.hash, b[fragmentIndex+1:]...)
+			u.forceHash = len(u.hash) == 0
 		}
-		return nil
+		u.forceQuery = len(u.queryString) == 0
+		return hostErr
 	}
 
 	// fragmentIndex >= 0 && queryIndex < 0
@@ -407,8 +448,9 @@ func (u *URI) parse(host, uri []byte, isTLS bool) error {
 	u.pathOriginal = append(u.pathOriginal, b[:fragmentIndex]...)
 	u.path = normalizePath(u.path, u.pathOriginal)
 	u.hash = append(u.hash, b[fragmentIndex+1:]...)
+	u.forceHash = len(u.hash) == 0
 
-	return nil
+	return hostErr
 }
 
 func validUserinfo(userinfo []byte) bool {
@@ -462,13 +504,7 @@ func isAuthorityDelimiter(uri []byte, n int) bool {
 	if n == 0 {
 		return true
 	}
-	scheme := uri[:n]
-	if scheme[len(scheme)-1] != ':' {
-		return false
-	}
-	// splitHostURI also accepts the empty scheme in "://host".
-	scheme = scheme[:len(scheme)-1]
-	return len(scheme) == 0 || isValidScheme(scheme)
+	return uri[n-1] == ':' && isValidScheme(uri[:n-1])
 }
 
 // parseHost parses host as an authority without user
@@ -719,14 +755,12 @@ func removeSegments(b, p []byte) []byte {
 }
 
 // removeParentSegments removes every occurrence of p from b together with the
-// path segment in front of it, and returns the result written over b. sep is
-// the separator left where that segment started; a zero sep keeps the byte
-// that is already there.
+// path segment in front of it, and returns the result written over b.
 //
 // Single pass for the same reason as removeSegments. Each parent lookup walks
 // back over a segment that the removal then drops, so the lookups add up to
 // one more pass over b.
-func removeParentSegments(b, p []byte, sep byte) []byte {
+func removeParentSegments(b, p []byte) []byte {
 	n := bytes.Index(b, p)
 	if n < 0 {
 		return b
@@ -738,21 +772,24 @@ func removeParentSegments(b, p []byte, sep byte) []byte {
 		w++
 		for w >= len(p) && b[w-1] == last && bytes.Equal(b[w-len(p):w], p) {
 			w = max(bytes.LastIndexByte(b[:w-len(p)], '/'), 0)
-			if sep != 0 {
-				b[w] = sep
-			}
 			w++
 		}
 	}
 	return b[:w]
 }
 
+func addLeadingSlash(dst, src []byte) []byte {
+	if len(src) == 0 || src[0] != '/' {
+		dst = append(dst, '/')
+	}
+	return dst
+}
+
 func normalizePath(dst, src []byte) []byte {
 	if len(src) == 1 && src[0] == '/' {
 		return append(dst[:0], '/')
 	}
-	dst = dst[:0]
-	dst = addLeadingSlash(dst, src)
+	dst = addLeadingSlash(dst[:0], src)
 	dst = decodeArgAppendNoPlus(dst, src)
 
 	// remove duplicate slashes
@@ -775,11 +812,15 @@ func normalizePath(dst, src []byte) []byte {
 // removeDotSegments removes the "." and ".." segments from path b and returns
 // the result written over b.
 func removeDotSegments(b []byte) []byte {
+	if filepath.Separator == '\\' && bytes.IndexByte(b, '\\') >= 0 {
+		return removeWindowsDotSegments(b)
+	}
+
 	// remove /./ parts
 	b = removeSegments(b, strSlashDotSlash)
 
 	// remove /foo/../ parts
-	b = removeParentSegments(b, strSlashDotDotSlash, '/')
+	b = removeParentSegments(b, strSlashDotDotSlash)
 
 	// remove trailing /foo/..
 	n := bytes.LastIndex(b, strSlashDotDot)
@@ -797,34 +838,46 @@ func removeDotSegments(b []byte) []byte {
 		b = b[:len(b)-1]
 	}
 
-	if filepath.Separator == '\\' {
-		// remove \.\ parts
-		b = removeSegments(b, strBackSlashDotBackSlash)
-
-		// remove /foo/..\ parts
-		b = removeParentSegments(b, strSlashDotDotBackSlash, 0)
-
-		// remove /foo\..\ parts
-		rooted := len(b) > 0 && b[0] == '/'
-		b = removeParentSegments(b, strBackSlashDotDotBackSlash, '\\')
-		if rooted {
-			// Collapsing a segment at the root can replace the URI's leading
-			// slash with a backslash. Keep the slash in the normalized path.
-			b[0] = '/'
-		}
-
-		// remove trailing \foo\..
-		n := bytes.LastIndex(b, strBackSlashDotDot)
-		if n >= 0 && n+len(strSlashDotDot) == len(b) {
-			nn := bytes.LastIndexByte(b[:n], '/')
-			if nn < 0 {
-				return append(b[:0], strSlash...)
-			}
-			b = b[:nn+1]
-		}
-	}
-
 	return b
+}
+
+// removeWindowsDotSegments resolves both kinds of separator in the same pass.
+// Keep the original separators between surviving segments.
+func removeWindowsDotSegments(b []byte) []byte {
+	isSeparator := func(c byte) bool { return c == '/' || c == '\\' }
+
+	// normalizePath provides a leading slash. Keep it even if a parent
+	// segment would otherwise walk above the root.
+	w := 1
+	for r := 1; r < len(b); {
+		end := r
+		for end < len(b) && !isSeparator(b[end]) {
+			end++
+		}
+		switch string(b[r:end]) {
+		case "..":
+			for w > 1 && isSeparator(b[w-1]) {
+				w--
+			}
+			for w > 1 && !isSeparator(b[w-1]) {
+				w--
+			}
+		case ".":
+			// Keep the separator already written before this segment.
+		default:
+			if end < len(b) {
+				end++
+			}
+			w += copy(b[w:], b[r:end])
+			r = end
+			continue
+		}
+		for end < len(b) && isSeparator(b[end]) {
+			end++
+		}
+		r = end
+	}
+	return b[:w]
 }
 
 // RequestURI returns RequestURI - i.e. URI without Scheme and Host.
@@ -847,17 +900,23 @@ func (u *URI) requestURIBytes(disablePathNormalizing bool) []byte {
 	} else {
 		dst = appendQuotedPath(u.requestURI[:0], u.Path())
 	}
+	u.requestURI = u.appendQueryString(dst)
+	return u.requestURI
+}
+
+// appendQueryString appends '?' and the query string to dst, with the changes
+// made through QueryArgs, if there is a query.
+func (u *URI) appendQueryString(dst []byte) []byte {
 	if u.parsedQueryArgs {
-		if u.queryArgs.Len() > 0 {
+		if u.queryArgs.Len() > 0 || u.forceQuery {
 			dst = append(dst, '?')
 			dst = u.queryArgs.AppendBytes(dst)
 		}
-	} else if len(u.queryString) > 0 {
+	} else if len(u.queryString) > 0 || u.forceQuery {
 		dst = append(dst, '?')
 		dst = append(dst, u.queryString...)
 	}
-	u.requestURI = dst
-	return u.requestURI
+	return dst
 }
 
 // LastPathSegment returns the last part of uri path after '/'.
@@ -977,22 +1036,41 @@ func (u *URI) updateBytes(newURI, buf []byte) ([]byte, error) {
 	// relative path
 	switch newURI[0] {
 	case '?':
-		// query string only update
-		u.SetQueryStringBytes(newURI[1:])
+		// query string update, optionally followed by a fragment
+		if n := bytes.IndexByte(newURI, '#'); n >= 0 {
+			u.SetQueryStringBytes(newURI[1:n])
+			u.SetHashBytes(newURI[n+1:])
+			u.forceHash = n == len(newURI)-1
+		} else {
+			u.SetQueryStringBytes(newURI[1:])
+		}
+		u.forceQuery = len(u.queryString) == 0
 		return append(buf[:0], u.FullURI()...), nil
 	case '#':
 		// update only hash
 		u.SetHashBytes(newURI[1:])
+		u.forceHash = true
 		return append(buf[:0], u.FullURI()...), nil
 	default:
 		// update the last path part after the slash
 		path := u.Path()
-		n = bytes.LastIndexByte(path, '/')
-		if n < 0 {
-			panic(fmt.Sprintf("BUG: path must contain at least one slash: %q %q", u.Path(), newURI))
+		if u.DisablePathNormalizing {
+			path = u.PathOriginal()
+			if len(path) == 0 {
+				path = strSlash
+			}
 		}
+		n = bytes.LastIndexByte(path, '/')
 		buf = u.appendSchemeHost(buf[:0])
-		buf = appendQuotedPath(buf, path[:n+1])
+		// SetPath also accepts paths without a leading slash.
+		if path[0] != '/' {
+			buf = append(buf, '/')
+		}
+		if u.DisablePathNormalizing {
+			buf = append(buf, path[:n+1]...)
+		} else {
+			buf = appendQuotedPath(buf, path[:n+1])
+		}
 		buf = append(buf, newURI...)
 		if err := u.Parse(nil, buf); err != nil {
 			return nil, err
@@ -1013,7 +1091,7 @@ func (u *URI) FullURI() []byte {
 func (u *URI) AppendBytes(dst []byte) []byte {
 	dst = u.appendSchemeHost(dst)
 	dst = append(dst, u.RequestURI()...)
-	if len(u.hash) > 0 {
+	if len(u.hash) > 0 || u.forceHash {
 		dst = append(dst, '#')
 		dst = append(dst, u.hash...)
 	}
@@ -1030,7 +1108,11 @@ func (u *URI) appendSchemeHost(dst []byte) []byte {
 //
 // WriteTo implements io.WriterTo interface.
 func (u *URI) WriteTo(w io.Writer) (int64, error) {
-	n, err := w.Write(u.FullURI())
+	b := u.FullURI()
+	n, err := w.Write(b)
+	if err == nil && n != len(b) {
+		err = io.ErrShortWrite
+	}
 	return int64(n), err
 }
 
